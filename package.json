@@ -22,6 +22,7 @@
     "src",
     "adapters",
     "examples",
+    "docs",
     "README.md",
     "LICENSE",
     ".env.example"
