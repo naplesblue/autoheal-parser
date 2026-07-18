@@ -277,3 +277,71 @@ test('多站并行入队: 两站同时进 L1 触发 heal → 队列必须恰好 
   assert.deepEqual(siteIds, ['example-blog', 'example-blog-two']);
   assert.ok(queue.every(e => e.type === 'heal' && e.status === 'pending'));
 });
+
+// ── 10. 摘要回源默认关闭 ─────────────────────────────────────────
+test('enrichSummaries 缺省关闭: L0 命中且 fresh 场景零回源请求,summary 保持 title 降级', async () => {
+  const store = makeMemoryStore();
+  let fetchCalls = 0;
+  const html = exampleHtml({ items: [{ slug: 'fresh-post', title: '最新一篇文章标题', date: '2026-07-17' }] });
+
+  const fetchFn = async (url) => {
+    fetchCalls++;
+    if (url === 'https://www.example-blog.test/') return htmlResponse(html);
+    throw new Error(`unexpected fetch(enrichSummaries 缺省应关闭,不该发起任何回源请求): ${url}`);
+  };
+
+  const result = await runMonitor([EXAMPLE_CONTRACT], { lookbackHours: 36, stateDir: STATE_DIR }, {
+    // 故意不传 cfg.enrichSummaries
+    fetchFn, nowFn: () => FIXED_NOW,
+    readStateFn: store.readStateFn, writeStateFn: store.writeStateFn,
+  });
+
+  assert.equal(result.length, 1);
+  assert.equal(result[0].summary, result[0].title, '未开启回源,summary 应保持标题降级');
+  assert.equal(fetchCalls, 1, 'DI fetchFn 计数应=入口 1 次,零回源请求');
+});
+
+// ── 11. 摘要回源开启:并发上限 + 重定向到私网被拒(SSRF) ──────────
+test('enrichSummaries 开启: 并发 ≤3,且重定向到私网地址的条目被安全边界拒收', async () => {
+  const store = makeMemoryStore();
+  const items = [1, 2, 3, 4, 5].map(n => ({ slug: `post-${n}`, title: `第${n}篇文章完整标题占位`, date: '2026-07-17' }));
+  const html = exampleHtml({ items });
+
+  let concurrent = 0;
+  let maxConcurrent = 0;
+  const fetchFn = async (url) => {
+    if (url === 'https://www.example-blog.test/') return htmlResponse(html);
+    // 剩下的都是逐条摘要回源请求
+    concurrent++;
+    maxConcurrent = Math.max(maxConcurrent, concurrent);
+    await new Promise(resolve => setTimeout(resolve, 5)); // 制造真实重叠窗口
+    concurrent--;
+    if (url.includes('post-5')) {
+      // 模拟服务端把这一条重定向到私网地址(SSRF 陷阱)
+      return {
+        status: 302,
+        headers: { get: (k) => (k.toLowerCase() === 'location' ? 'https://127.0.0.1/internal' : null) },
+        text: async () => '',
+      };
+    }
+    return {
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : null) },
+      text: async () => `<html><head><meta name="description" content="这是 ${url} 对应文章的摘要内容,长度需超过二十个字符的门槛。"></head><body></body></html>`,
+    };
+  };
+
+  const result = await runMonitor([EXAMPLE_CONTRACT], { lookbackHours: 36, stateDir: STATE_DIR, enrichSummaries: true }, {
+    fetchFn, nowFn: () => FIXED_NOW,
+    readStateFn: store.readStateFn, writeStateFn: store.writeStateFn,
+  });
+
+  assert.equal(result.length, 5);
+  assert.ok(maxConcurrent <= 3, `并发上限应 ≤3,实测峰值 ${maxConcurrent}`);
+
+  const post5 = result.find(i => i.url.includes('post-5'));
+  assert.equal(post5.summary, post5.title, '重定向到私网的条目应被安全边界拒收,摘要保持标题降级');
+
+  const others = result.filter(i => !i.url.includes('post-5'));
+  assert.ok(others.length === 4 && others.every(i => i.summary !== i.title), '其余条目应成功回源拿到摘要');
+});

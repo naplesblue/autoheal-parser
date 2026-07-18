@@ -34,12 +34,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { applyRuleVariants } from './rule_parse.mjs';
 import { validateParsedItems, filterFreshItems } from './item_contract.mjs';
 import { extractByLLM } from './llm_extract.mjs';
+import { safeFetchFollowRedirects } from './content_probe.mjs';
 import { resolveStatePaths, normalizeContracts } from './config_util.mjs';
 
 const SITE_BUDGET_MS = 35_000;
 const DEFAULT_LOOKBACK_HOURS = 36;
 const SNAPSHOT_RETENTION = 5;
 const ENTRY_POLL_MS = 25; // 入口 fetch 的 deadline 轮询周期,与 llm_extract.mjs 同款手法
+const ENRICH_PER_ITEM_BUDGET_MS = 8000;
+const ENRICH_CONCURRENCY = 3;
+const ENRICH_HTML_TRUNCATE_CHARS = 200_000;
 
 // 本模块永远只写 status:'pending';这里预留未来治愈流程(L2)会写入的终态,
 // 用于「未终态事件才算重复」的去重判定,目前实际命中的只有 'pending'。
@@ -249,36 +253,69 @@ function buildQueueEntry({ site, htmlSha, snapshotPath, rules, type, baselineIte
   };
 }
 
-// ── fresh 条目摘要回源补全 ───────────────────────────────────────
+// ── fresh 条目摘要回源补全(默认关闭,cfg.enrichSummaries=true 才启用) ──────
 // 列表卡片常无摘要,summary 降级=标题——下游任何要读摘要做判断的环节(相关性/排序/
 // 摘要展示)只能看到裸标题,信息量不足。只对 summary===title 的 fresh 条目回源
-//(数量通常很少,成本可忽略);单请求 8s 预算,fail-open,拿不到就保持 title 降级。
-async function enrichSummaries(fresh, site, deps, siteDeadline) {
+//(数量通常很少,成本可忽略);单条 8s 预算、并发 ≤3、总预算并入站点 35s(用同一个
+// siteDeadline,不额外加时间),fail-open,拿不到就保持 title 降级。
+//
+// 复用 content_probe.mjs 的 safeFetchFollowRedirects——这条路径直接拿列表页给的 URL
+// 发请求,必须过同一套「每跳都查 SSRF」的安全边界,不能自己平行造一份只查 res.ok
+// 的裸 fetch(那是审计发现的口子:恶意/被劫持的列表页可以把摘要回源导向内网)。
+//
+// timer 覆盖窗口:AbortController 的 signal 从 fetch 一路带到 res.text() 读完才
+// clearTimeout——不能在拿到 headers 后就提前清 timer,否则 body 读取阶段(可能被
+// 缓慢/挂起的服务端拖住)会失去超时保护,读到 8s 预算耗尽后还继续挂着。
+async function enrichOneSummary(item, site, deps, siteDeadline) {
   const { fetchFn, nowFn } = deps;
-  for (const item of fresh) {
-    if (item.summary && item.summary !== item.title) continue;
-    const budget = Math.min(8000, siteDeadline - nowFn());
-    if (budget <= 0) return;
-    try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), budget);
-      const res = await fetchFn(item.url, { headers: { 'User-Agent': site.uaContract }, signal: ctrl.signal });
-      clearTimeout(timer);
-      if (!res.ok) continue;
-      const html = (await res.text()).slice(0, 200_000);
-      // meta description 优先,退而求 og:description;都无则首个 ≥40 字符的 <p>
-      const meta = html.match(/<meta\s+name="description"\s+content="([^"]{20,500})"/i)
-        || html.match(/<meta\s+property="og:description"\s+content="([^"]{20,500})"/i);
-      let summary = meta?.[1];
-      if (!summary) {
-        const paras = [...html.matchAll(/<p[^>]*>([\s\S]{40,600}?)<\/p>/gi)]
-          .map(m => m[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
-          .filter(t => t.length >= 40);
-        summary = paras[0];
-      }
-      if (summary) item.summary = summary.slice(0, 500);
-    } catch { /* fail-open:保持 title 摘要 */ }
+  const budget = Math.min(ENRICH_PER_ITEM_BUDGET_MS, siteDeadline - nowFn());
+  if (budget <= 0) return;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), budget);
+  try {
+    const fetched = await safeFetchFollowRedirects(item.url, {
+      fetchFn,
+      signal: controller.signal,
+      headers: { 'User-Agent': site.uaContract },
+    });
+    if (!fetched.ok) return; // SSRF 拒收 / 网络失败 / 太多跳转 → fail-open,保持 title 降级
+    const { res } = fetched;
+    if (res.status < 200 || res.status >= 300) return;
+
+    const html = (await res.text()).slice(0, ENRICH_HTML_TRUNCATE_CHARS); // 仍在 timer 保护窗口内
+    // meta description 优先,退而求 og:description;都无则首个 ≥40 字符的 <p>
+    const meta = html.match(/<meta\s+name="description"\s+content="([^"]{20,500})"/i)
+      || html.match(/<meta\s+property="og:description"\s+content="([^"]{20,500})"/i);
+    let summary = meta?.[1];
+    if (!summary) {
+      const paras = [...html.matchAll(/<p[^>]*>([\s\S]{40,600}?)<\/p>/gi)]
+        .map(m => m[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
+        .filter(t => t.length >= 40);
+      summary = paras[0];
+    }
+    if (summary) item.summary = summary.slice(0, 500);
+  } catch { /* fail-open:保持 title 摘要 */ } finally {
+    clearTimeout(timer);
   }
+}
+
+async function enrichSummaries(fresh, site, deps, siteDeadline) {
+  const targets = fresh.filter(item => !item.summary || item.summary === item.title);
+  if (!targets.length) return;
+  const queue = [...targets];
+
+  async function worker() {
+    for (;;) {
+      if (deps.nowFn() >= siteDeadline) return; // 预算已尽,不再发起新的回源请求
+      const item = queue.shift();
+      if (!item) return;
+      await enrichOneSummary(item, site, deps, siteDeadline);
+    }
+  }
+
+  const workerCount = Math.min(ENRICH_CONCURRENCY, queue.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
 }
 
 // ── 单站编排 ─────────────────────────────────────────────────────
@@ -316,7 +353,9 @@ async function processSite(site, cfg, deps, paths) {
     if (winner) {
       const fresh = filterFreshItems(winner.validated.items, lookbackHours, nowFn());
       console.error(`[AUTOHEAL] ${site.id} L0=ok L1=no fresh=${fresh.length} queued=no`);
-      await enrichSummaries(fresh, site, deps, siteDeadline);
+      if (cfg.enrichSummaries) {
+        await enrichSummaries(fresh, site, deps, siteDeadline);
+      }
       return { freshItems: fresh, candidate: null };
     }
 
@@ -385,7 +424,11 @@ async function commitCandidates(candidates, deps, paths) {
  * 逐站跑一遍自愈解析器管线(L0→L1→入队)。绝不抛出,单站故障不影响其他站。
  *
  * @param {Array<object>|Record<string,object>} contracts  站点契约集合(数组或 id→契约映射)
- * @param {{lookbackHours?: number, stateDir?: string}} [cfg]
+ * @param {{lookbackHours?: number, stateDir?: string, enrichSummaries?: boolean}} [cfg]
+ *   enrichSummaries 默认 false(隐藏成本关闭):L0 命中但摘要降级为标题的 fresh 条目
+ *   不会触发任何额外回源请求,采集只有入口这一次网络往返。显式传 true 才对这些条目
+ *   逐条回源补摘要(并发 ≤3、单条 8s、总预算并入站点 35s、安全边界同 L1 内容探针),
+ *   见文件头「摘要回源」一节与 README「隐藏成本」。
  * @param {{fetchFn?, callLLMFn?, nowFn?, readStateFn?, writeStateFn?}} [deps]
  *   callLLMFn 未传 → 纯 L0 模式:解析失败只告警,不兜底、不入队(见文件头「无 LLM 降级档」)。
  * @returns {Promise<Array<{title,url,publishedAt,summary,source}>>}
