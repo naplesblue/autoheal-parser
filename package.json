@@ -4,11 +4,28 @@
   "description": "Contract-anchored self-healing HTML parser for a small set of sites you care about (dated item feeds: blogs, newsrooms, changelogs).",
   "type": "module",
   "license": "MIT",
+  "author": "Naples",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/naplesblue/autoheal-parser.git"
+  },
+  "homepage": "https://github.com/naplesblue/autoheal-parser#readme",
+  "bugs": {
+    "url": "https://github.com/naplesblue/autoheal-parser/issues"
+  },
   "main": "src/index.mjs",
   "exports": {
     ".": "./src/index.mjs",
     "./adapters/deepseek": "./adapters/deepseek.mjs"
   },
+  "files": [
+    "src",
+    "adapters",
+    "examples",
+    "README.md",
+    "LICENSE",
+    ".env.example"
+  ],
   "scripts": {
     "test": "node --test",
     "quickstart": "node --env-file-if-exists=.env examples/quickstart.mjs",
