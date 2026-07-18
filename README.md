@@ -149,7 +149,7 @@ const summary = await healPendingEvents([contract], { stateDir: './state' }, {
 export const contract = {
   id: 'example-news',                          // 站点标识,状态文件按这个 id 分区存
   entryOrigin: 'https://www.example.com',       // 列表页去哪抓;必须是纯 origin(无路径/尾斜杠),fetch 最终 origin 必须仍在这里
-  entryPath: '/news',                           // 与 entryOrigin 拼成完整入口 URL
+  entryPath: '/news',                           // 以单个 / 开头的站内绝对路径;根路径写 '/'
   articleOrigins: ['https://www.example.com'],  // 文章 URL 允许的 origin 白名单(纯 origin;可与入口跨域)
   articlePathRule: /^\/news\/[a-z0-9-]+$/,      // 文章 path 必须满足的正则;裸目录页应该不匹配;不允许 g/y 标志
   fetchMethod: 'plain-fetch',                   // 当前只支持 plain-fetch(直接 fetch 拿到手即可解)

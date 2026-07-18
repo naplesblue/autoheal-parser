@@ -109,6 +109,20 @@ test('validateContract: entryOrigin 带路径(不是纯 origin)→ 报错(下游
   assert.throws(() => validateContract(c), /entryOrigin/);
 });
 
+test('validateContract: entryPath 只接受解析后仍属于 entryOrigin 的站内绝对路径', () => {
+  for (const bad of ['', 'news', '@unexpected.example/', '//unexpected.example/news', '/\\unexpected.example/news', '/\\@unexpected.example/news']) {
+    const c = freshValidContract();
+    c.entryPath = bad;
+    assert.throws(() => validateContract(c), /entryPath/, `entryPath=${JSON.stringify(bad)} 应报错`);
+  }
+
+  for (const good of ['/', '/news', '/news?page=2']) {
+    const c = freshValidContract();
+    c.entryPath = good;
+    assert.equal(validateContract(c), true, `entryPath=${JSON.stringify(good)} 应通过`);
+  }
+});
+
 test('validateContract: articleOrigins 含带路径项 → 报错', () => {
   const c = freshValidContract();
   c.articleOrigins = ['https://cdn.example-blog.test', 'https://cdn.example-blog.test/blog'];

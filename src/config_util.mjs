@@ -81,6 +81,19 @@ export function validateContract(contract) {
   if (typeof contract.entryOrigin !== 'string' || !contract.entryOrigin) fail('缺少必填字段 entryOrigin,应为非空 string');
   requirePureOrigin(contract.entryOrigin, 'entryOrigin');
   if (typeof contract.entryPath !== 'string') fail('缺少必填字段 entryPath,应为 string');
+  // 入口 URL 由 entryOrigin + entryPath 组成。entryPath 若允许 "@other.example/"
+  // 或 "//other.example/path"，URL 解析会把 other.example 当成真正主机，导致身份
+  // 校验虽然最终拒绝页面，却已经先向契约外域名发出了请求。只接受站内绝对路径：
+  // 必须以单个 / 开头；根路径明确写成 "/"，不接受空串或协议相对 URL。
+  if (!contract.entryPath.startsWith('/') || contract.entryPath.startsWith('//')) {
+    fail(`的 entryPath 应为以单个 / 开头的站内绝对路径(根路径写 "/"),得到 ${JSON.stringify(contract.entryPath)}`);
+  }
+  // WHATWG URL 会把反斜杠当作路径分隔符；例如 "/\\other.example/" 仍可能被
+  // 解析到 other.example。不要只依赖字符串前缀，按真实 URL 语义再核对一次 origin。
+  const resolvedEntryUrl = new URL(contract.entryPath, contract.entryOrigin);
+  if (resolvedEntryUrl.origin !== contract.entryOrigin) {
+    fail(`的 entryPath 解析后必须仍属于 entryOrigin ${JSON.stringify(contract.entryOrigin)},得到 ${JSON.stringify(resolvedEntryUrl.href)}`);
+  }
 
   if (!Array.isArray(contract.articleOrigins) || contract.articleOrigins.length === 0) {
     fail('的 articleOrigins 应为非空数组');

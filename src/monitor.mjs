@@ -117,7 +117,18 @@ async function fetchEntry(site, deps, budgetMs) {
     }
     if (controller.signal.aborted) return { ok: false, reason: 'timeout' };
 
-    const url = `${site.entryOrigin}${site.entryPath}`;
+    // validateContract 已要求 entryPath 是以单个 / 开头的站内绝对路径；这里仍在
+    // 发请求前复核最终 origin，防止未来新增调用路径绕过入口校验时访问契约外域名。
+    let url;
+    try {
+      const entryUrl = new URL(site.entryPath, site.entryOrigin);
+      if (entryUrl.origin !== site.entryOrigin) {
+        return { ok: false, reason: 'entry_origin_mismatch' };
+      }
+      url = entryUrl.href;
+    } catch {
+      return { ok: false, reason: 'entry_url_invalid' };
+    }
     let res;
     try {
       res = await fetchFn(url, {
