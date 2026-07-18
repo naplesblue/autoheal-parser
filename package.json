@@ -15,7 +15,7 @@
     "bench": "node --env-file-if-exists=.env bench/parser_bench.mjs"
   },
   "engines": {
-    "node": ">=22.9"
+    "node": ">=22.13"
   },
   "dependencies": {
     "@mozilla/readability": "^0.6.0",
