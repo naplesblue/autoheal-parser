@@ -460,7 +460,15 @@ export async function runMonitor(contracts, cfg = {}, deps = {}) {
   );
 
   const candidates = results.map(r => r.candidate).filter(Boolean);
-  await commitCandidates(candidates, resolvedDeps, paths);
+  try {
+    await commitCandidates(candidates, resolvedDeps, paths);
+  } catch (e) {
+    // 状态层(快照/队列)写盘失败绝不允许连坐内容:此时 fresh items 已经取回,
+    // 「当轮不断供」优先于治愈事件入队——丢的只是本轮 heal/observe 候选,大声告警后放行。
+    console.error(
+      `[AUTOHEAL] 治愈候选入队/快照写盘失败(fail-open,丢弃本轮 ${candidates.length} 个候选,内容照常返回): ${e?.message}`
+    );
+  }
 
   return results.flatMap(r => r.freshItems);
 }

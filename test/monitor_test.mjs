@@ -278,6 +278,30 @@ test('多站并行入队: 两站同时进 L1 触发 heal → 队列必须恰好 
   assert.ok(queue.every(e => e.type === 'heal' && e.status === 'pending'));
 });
 
+// ── 9b. 状态写入失败不破坏 fail-open(评审复现:入队/快照写盘失败丢 freshItems)──
+// commitCandidates 若未兜底,快照/队列写盘抛错会让整个 runMonitor reject——
+// 此时 L1 已经成功取回内容,「当轮不断供」的核心承诺被状态层 I/O 故障破坏。
+test('状态写入失败: L1 已取回 1 条但快照/队列写盘抛错 → runMonitor 仍返回 freshItems(fail-open)', async () => {
+  const freshIso = '2026-07-17T07:30:00.000Z';
+  const fetchFn = async (url) => {
+    if (url === 'https://www.example-blog.test/') return htmlResponse(BROKEN_SELECTOR_HTML);
+    if (url === 'https://cdn.example-blog.test/posts/new-layout-post') return htmlResponse(ARTICLE_HTML);
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const callLLMFn = async () => JSON.stringify({
+    items: [{ title: '新版博客文章标题', url: 'https://cdn.example-blog.test/posts/new-layout-post', publishedAt: freshIso }],
+  });
+
+  const result = await runMonitor([EXAMPLE_CONTRACT], { lookbackHours: 36, stateDir: STATE_DIR }, {
+    fetchFn, callLLMFn, nowFn: () => FIXED_NOW,
+    readStateFn: async () => null,
+    writeStateFn: async (p) => { throw new Error(`state write failed: ${p}`); },
+  });
+
+  assert.equal(result.length, 1, '状态层写盘失败只该丢本轮治愈事件,不该丢已取回的内容');
+  assert.equal(result[0].url, 'https://cdn.example-blog.test/posts/new-layout-post');
+});
+
 // ── 10. 摘要回源默认关闭 ─────────────────────────────────────────
 test('enrichSummaries 缺省关闭: L0 命中且 fresh 场景零回源请求,summary 保持 title 降级', async () => {
   const store = makeMemoryStore();
