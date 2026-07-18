@@ -511,6 +511,66 @@ test('归档写入失败: archiveRegression 写入抛错 → 规则版本不变(
   assert.equal(notify.calls.length, 0, '中途重试不该发终态通知');
 });
 
+// ── ⑬ 崩溃窗口(评审复现):规则已落盘、队列落盘失败 → 下一轮不得误判 cas_conflict ──
+// 规则(processEvent 内落盘)与队列(healPendingEvents 收尾统一落盘)是两个文件,没法
+// 真原子。若进程在两次写盘之间崩溃/队列写盘失败:磁盘上规则已是 version+1,事件却还是
+// pending(baseRuleVersion=旧)。旧实现下一轮 CAS 直接判 cas_conflict → failed——但当前
+// 现行规则恰恰就是这个事件自己发布的。修法:发布时在规则里记 sourceEventId,CAS 冲突时
+// 若现行规则正是本事件发布的,协调为 acked(补记)而非 failed。
+test('崩溃窗口: 规则写成功+队列写失败 → 下一轮同事件协调为 acked(不误判 cas_conflict)', async () => {
+  const store = makeMemoryStore();
+  const notify = makeNotifyRecorder();
+  const snapshotHtml = pageHtml([
+    { url: 'https://cdn.example-blog.test/posts/post-a', title: '文章A完整标题', date: '2026-07-15' },
+    { url: 'https://cdn.example-blog.test/posts/post-b', title: '文章B完整标题', date: '2026-07-16' },
+  ]);
+  store.files.set('/fake/snapshot-1.html', snapshotHtml);
+  store.files.set(PATHS.queuePath, JSON.stringify([makeHealEvent()]));
+
+  let llmCalls = 0;
+  const callLLMFn = stubCallLLM(
+    { itemSelector: NEW_LAYOUT_SELECTOR, excludeHrefs: ['https://cdn.example-blog.test/posts'], fields: NEW_LAYOUT_FIELDS },
+    { onCall: () => { llmCalls++; } }
+  );
+
+  // 第 1 轮:队列写盘抛错(规则/归档照常),模拟「规则已落盘、队列没落盘」的崩溃窗口
+  const queueFailingWriteStateFn = async (p, content) => {
+    if (p === PATHS.queuePath) throw new Error('crash between rules and queue persist (simulated)');
+    store.files.set(p, content);
+  };
+  await healPendingEvents(CONTRACTS, { stateDir: STATE_DIR }, {
+    nowFn: () => FIXED_NOW,
+    readStateFn: store.readStateFn,
+    writeStateFn: queueFailingWriteStateFn,
+    callLLMFn,
+    notifyFn: notify.notifyFn,
+  });
+
+  const rulesAfterCrash = JSON.parse(store.files.get(PATHS.rulesPath));
+  assert.equal(rulesAfterCrash[SITE_ID].version, SEED_VERSION + 1, '前提:规则确已发布');
+  assert.equal(JSON.parse(store.files.get(PATHS.queuePath))[0].status, 'pending', '前提:队列没写成,事件仍 pending');
+
+  // 第 2 轮:磁盘恢复正常,同一个事件再次到期
+  const summary = await healPendingEvents(CONTRACTS, { stateDir: STATE_DIR }, {
+    nowFn: () => FIXED_NOW,
+    readStateFn: store.readStateFn,
+    writeStateFn: store.writeStateFn,
+    callLLMFn,
+    notifyFn: notify.notifyFn,
+  });
+
+  assert.equal(summary.failed, 0, '现行规则就是本事件发布的,不得误判 cas_conflict');
+  assert.equal(summary.healed, 1, '协调补记应计入 healed');
+  assert.equal(llmCalls, 1, '第 2 轮是补记账,不该再调 LLM');
+
+  const queue = JSON.parse(store.files.get(PATHS.queuePath));
+  assert.equal(queue[0].status, 'acked');
+  assert.equal(queue[0].publishedVersion, SEED_VERSION + 1);
+
+  const rules = JSON.parse(store.files.get(PATHS.rulesPath));
+  assert.equal(rules[SITE_ID].version, SEED_VERSION + 1, '规则不该被重复发布再 +1');
+});
+
 // ── ⑫ 通知失败(评审复现):规则已发布、事件已 healed,不因通知失败被回滚 ──
 test('通知失败: notifyFn 抛错 → 规则已发布(version+1)且事件仍是 healed/acked,不回滚', async () => {
   const store = makeMemoryStore();

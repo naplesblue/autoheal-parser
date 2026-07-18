@@ -506,6 +506,22 @@ async function processEvent(event, ctx) {
 
   // CAS:写回前(此处提前判定,规则在处理单事件期间不会被本进程外部改动)校验 baseRuleVersion
   if (event.baseRuleVersion !== (siteRulesNow.version ?? null)) {
+    // 崩溃窗口协调:规则(processEvent 内落盘)与队列(收尾统一落盘)是两个文件,进程
+    // 若在两次写盘之间死掉,磁盘上会留下「规则已发布、事件仍 pending」的不一致。此时
+    // 版本必然对不上,但若现行规则的 sourceEventId 正是本事件——冲突就是它自己上一轮
+    // 发布造成的,补记 acked 而非误判 failed(旧规则文件无 sourceEventId,永不匹配,
+    // 真正的外部冲突仍走 failed)。
+    if (siteRulesNow.sourceEventId === event.eventId) {
+      event.status = 'acked';
+      event.candidateLayoutId = siteRulesNow.variants?.[0]?.layoutId ?? event.candidateLayoutId;
+      event.healedAt = new Date(now).toISOString();
+      event.publishedVersion = siteRulesNow.version;
+      await safeNotify(
+        notifyFn,
+        `📐 [${site.id}] 治愈已发布(崩溃恢复补记,v${siteRulesNow.version};上一轮可能已发过成功通知)`
+      );
+      return 'healed';
+    }
     markFailedTerminal(event, now, 'cas_conflict');
     await sendFailureNotify(event, notifyFn);
     return 'failed';
@@ -574,6 +590,10 @@ async function processEvent(event, ctx) {
   const newVersion = siteRulesNow.version + 1;
   const publishedSiteRules = {
     version: newVersion,
+    // 记录发布来源事件:队列若没来得及落盘(崩溃窗口),下一轮靠它把 CAS 冲突协调为
+    // 补记 acked,而不是把自己发布的规则误判成外部冲突。prev 故意不携带——回滚出的
+    // 旧版规则不是任何事件发布的。
+    sourceEventId: event.eventId,
     variants: [newVariant, ...siteRulesNow.variants],
     prev: { version: siteRulesNow.version, variants: siteRulesNow.variants },
   };
