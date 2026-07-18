@@ -1,0 +1,385 @@
+/**
+ * monitor.mjs — 采集编排(L0 规则解析 → L1 LLM 兜底 → L2 治愈队列)
+ *
+ * 逐站独立跑一遍「入口 fetch → 源身份校验 → 规则解析(L0) → LLM 直抽兜底(L1) →
+ * 治愈事件入队」,单站互不拖累(各自 try 包裹),单站总预算 35s。
+ *
+ * 「解析器健康」与「有没有新文章」是两个正交问题(见 item_contract.mjs):L0 命中
+ * 但全是旧文 = 合法返回空,零 LLM 调用、零入队;只有 L0 全部变体都判定失败,才会
+ * 升级到 L1 兜底,并把这次失败(连同 L1 的产出/失败)记成一个治愈/观测事件,供
+ * 后续离线的治愈流程(L2,parser_heal.mjs)消费。
+ *
+ * 无 LLM 降级档:deps.callLLMFn 未提供时,L0 照常跑;L0 失败只告警,不调 L1、不入队——
+ * 这是「先只跑监控,想要自愈再填 LLM key」的采用坡道。
+ *
+ * DI 设计:readStateFn/writeStateFn 是通用的「按绝对路径读写文件内容」抽象(而非
+ * 只服务某一个状态文件),默认实现落到真实磁盘(cfg.stateDir 派生的路径,见
+ * config_util.mjs),写入原子(临时文件 + rename)。测试注入内存版即可让全流程
+ * 零磁盘 I/O、零网络、零真实 LLM。
+ *
+ * 快照保留(每站最近 5 份、按 mtime 淘汰)只在「确实使用默认真实磁盘 writeStateFn」
+ * 时才触发真实目录扫描/删除——测试注入自定义 writeStateFn 时天然跳过,不会误碰
+ * 仓库里的真实状态目录。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { applyRuleVariants } from './rule_parse.mjs';
+import { validateParsedItems, filterFreshItems } from './item_contract.mjs';
+import { extractByLLM } from './llm_extract.mjs';
+import { resolveStatePaths, normalizeContracts } from './config_util.mjs';
+
+const SITE_BUDGET_MS = 35_000;
+const DEFAULT_LOOKBACK_HOURS = 36;
+const SNAPSHOT_RETENTION = 5;
+const ENTRY_POLL_MS = 25; // 入口 fetch 的 deadline 轮询周期,与 llm_extract.mjs 同款手法
+
+// 本模块永远只写 status:'pending';这里预留未来治愈流程(L2)会写入的终态,
+// 用于「未终态事件才算重复」的去重判定,目前实际命中的只有 'pending'。
+const TERMINAL_STATUSES = new Set(['resolved', 'rejected', 'expired']);
+
+// ── 默认状态存取(真实磁盘) ──────────────────────────────────────
+function defaultReadState(filePath) {
+  try {
+    return fs.readFileSync(filePath, 'utf-8');
+  } catch {
+    return null; // 不存在/不可读 → 视为「没有」,调用方决定如何降级,不抛
+  }
+}
+
+function defaultWriteState(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  fs.writeFileSync(tmpPath, content, 'utf-8');
+  fs.renameSync(tmpPath, filePath); // 原子写:同文件系统内 rename 是原子操作
+}
+
+function sha256Hex(text) {
+  return createHash('sha256').update(text, 'utf-8').digest('hex');
+}
+
+// ── 源身份校验 ───────────────────────────────────────────────────
+function extractTitle(html) {
+  const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html || '');
+  return m ? m[1] : '';
+}
+
+function checkIdentity(site, finalUrl, html) {
+  let finalOrigin;
+  try {
+    finalOrigin = new URL(finalUrl).origin;
+  } catch {
+    return false;
+  }
+  if (finalOrigin !== site.entryOrigin) return false;
+
+  const marker = site.identityMarker;
+  if (marker?.type === 'title-contains') {
+    return extractTitle(html).includes(marker.value);
+  }
+  return false; // 未知 marker 类型:保守判失败,不放行契约之外的身份判定方式
+}
+
+// ── 入口 fetch(deadline 用注入 nowFn 驱动,测试可不真等) ─────────
+async function fetchEntry(site, deps, budgetMs) {
+  const { fetchFn, nowFn } = deps;
+  const t0 = nowFn();
+  const remaining = () => budgetMs - (nowFn() - t0);
+  const controller = new AbortController();
+  let pollTimer = null;
+
+  try {
+    if (remaining() <= 0) {
+      controller.abort();
+    } else {
+      pollTimer = setInterval(() => {
+        if (remaining() <= 0) {
+          controller.abort();
+          if (pollTimer) clearInterval(pollTimer);
+        }
+      }, ENTRY_POLL_MS);
+    }
+    if (controller.signal.aborted) return { ok: false, reason: 'timeout' };
+
+    const url = `${site.entryOrigin}${site.entryPath}`;
+    let res;
+    try {
+      res = await fetchFn(url, {
+        headers: { 'User-Agent': site.uaContract },
+        signal: controller.signal,
+      });
+    } catch (e) {
+      if (e?.name === 'AbortError' || controller.signal.aborted) return { ok: false, reason: 'timeout' };
+      return { ok: false, reason: 'network_error', detail: e?.message };
+    }
+    if (controller.signal.aborted) return { ok: false, reason: 'timeout' };
+    if (!res || res.status < 200 || res.status >= 300) {
+      return { ok: false, reason: `http_${res?.status ?? 'none'}` };
+    }
+    const html = await res.text();
+    const finalUrl = res.url || url;
+    return { ok: true, html, finalUrl };
+  } finally {
+    if (pollTimer) clearInterval(pollTimer);
+  }
+}
+
+// ── 规则加载:override 优先,损坏/缺失回退 seed ──────────────────
+async function loadRules(site, deps, paths) {
+  let raw;
+  try {
+    raw = await deps.readStateFn(paths.rulesPath);
+  } catch (e) {
+    console.error(`[AUTOHEAL] ${site.id} override 规则读取异常,回退 seed: ${e.message}`);
+    return site.seedRules;
+  }
+  if (raw == null) return site.seedRules; // 文件不存在:正常状态,静默回退
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    console.error(`[AUTOHEAL] ${site.id} override 规则损坏(JSON 解析失败),回退 seed: ${e.message}`);
+    return site.seedRules;
+  }
+
+  const siteRules = parsed?.[site.id];
+  if (siteRules && Array.isArray(siteRules.variants) && siteRules.variants.length) {
+    return siteRules;
+  }
+  return site.seedRules; // 该站没有 override 条目:正常状态,静默回退
+}
+
+// ── L0:逐变体校验,第一个 verdict=ok 的赢 ────────────────────────
+function runL0(html, rules, site, nowFn, baseUrl) {
+  // baseUrl=入口最终 URL:相对 href 站点解析为绝对,item_contract 才能过
+  const variantsOut = applyRuleVariants(html, rules, { baseUrl });
+  const evaluated = variantsOut.map(v => ({
+    layoutId: v.layoutId,
+    validated: validateParsedItems(v.rawItems, site, { now: nowFn() }),
+  }));
+  const winner = evaluated.find(e => e.validated.verdict === 'ok') || null;
+  return { evaluated, winner };
+}
+
+// ── 治愈队列读写 ─────────────────────────────────────────────────
+async function loadQueue(deps, paths) {
+  let raw;
+  try {
+    raw = await deps.readStateFn(paths.queuePath);
+  } catch {
+    return [];
+  }
+  if (raw == null) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    console.error('[AUTOHEAL] 治愈队列文件解析失败,视为空队列');
+    return [];
+  }
+}
+
+async function saveQueue(queue, deps, paths) {
+  await deps.writeStateFn(paths.queuePath, JSON.stringify(queue, null, 2));
+}
+
+// ── 快照:同名幂等写,仅真实磁盘场景做 mtime 保留(最近 5 份/站) ──
+function pruneOldSnapshots(siteId, snapshotDir) {
+  try {
+    const files = fs.readdirSync(snapshotDir)
+      .filter(f => f.startsWith(`${siteId}-`) && f.endsWith('.html'))
+      .map(f => {
+        const full = path.join(snapshotDir, f);
+        return { full, mtime: fs.statSync(full).mtimeMs };
+      })
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const stale of files.slice(SNAPSHOT_RETENTION)) {
+      fs.unlinkSync(stale.full);
+    }
+  } catch (e) {
+    console.error(`[AUTOHEAL] ${siteId} 快照清理失败(忽略): ${e.message}`);
+  }
+}
+
+async function writeSnapshot(siteId, htmlSha, html, deps, paths) {
+  const shortSha = htmlSha.slice(0, 12);
+  const snapshotPath = path.join(paths.snapshotDir, `${siteId}-${shortSha}.html`);
+  let existing = null;
+  try {
+    existing = await deps.readStateFn(snapshotPath);
+  } catch {
+    existing = null;
+  }
+  if (existing == null) {
+    await deps.writeStateFn(snapshotPath, html);
+  }
+  // 只有真用默认(真实磁盘)writeStateFn 才做真实目录扫描/淘汰;
+  // 注入内存版 writeStateFn(测试)时,引用不相等,天然跳过,不碰真实状态目录。
+  if (deps.writeStateFn === defaultWriteState) {
+    pruneOldSnapshots(siteId, paths.snapshotDir);
+  }
+  return snapshotPath;
+}
+
+// ── 入队(去重:同 siteId+htmlSha256 的未终态事件不重复入队) ──────
+async function enqueueHealEvent({ site, htmlSha, html, rules, type, baselineItems, reason, deps, paths }) {
+  const queue = await loadQueue(deps, paths);
+  const dup = queue.find(e => e.siteId === site.id && e.htmlSha256 === htmlSha && !TERMINAL_STATUSES.has(e.status));
+  if (dup) return false;
+
+  const snapshotPath = await writeSnapshot(site.id, htmlSha, html, deps, paths);
+  const nowIso = new Date(deps.nowFn()).toISOString();
+
+  queue.push({
+    eventId: randomUUID(),
+    type,
+    siteId: site.id,
+    htmlSha256: htmlSha,
+    snapshotPath,
+    baseRuleVersion: rules?.version ?? null,
+    fromLayoutId: rules?.variants?.[0]?.layoutId ?? null,
+    candidateLayoutId: null,
+    baselineItems,
+    reason,
+    attempts: 0,
+    nextRetryAt: nowIso,
+    status: 'pending',
+    createdAt: nowIso,
+  });
+  await saveQueue(queue, deps, paths);
+  return true;
+}
+
+// ── fresh 条目摘要回源补全 ───────────────────────────────────────
+// 列表卡片常无摘要,summary 降级=标题——下游任何要读摘要做判断的环节(相关性/排序/
+// 摘要展示)只能看到裸标题,信息量不足。只对 summary===title 的 fresh 条目回源
+//(数量通常很少,成本可忽略);单请求 8s 预算,fail-open,拿不到就保持 title 降级。
+async function enrichSummaries(fresh, site, deps, siteDeadline) {
+  const { fetchFn, nowFn } = deps;
+  for (const item of fresh) {
+    if (item.summary && item.summary !== item.title) continue;
+    const budget = Math.min(8000, siteDeadline - nowFn());
+    if (budget <= 0) return;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), budget);
+      const res = await fetchFn(item.url, { headers: { 'User-Agent': site.uaContract }, signal: ctrl.signal });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const html = (await res.text()).slice(0, 200_000);
+      // meta description 优先,退而求 og:description;都无则首个 ≥40 字符的 <p>
+      const meta = html.match(/<meta\s+name="description"\s+content="([^"]{20,500})"/i)
+        || html.match(/<meta\s+property="og:description"\s+content="([^"]{20,500})"/i);
+      let summary = meta?.[1];
+      if (!summary) {
+        const paras = [...html.matchAll(/<p[^>]*>([\s\S]{40,600}?)<\/p>/gi)]
+          .map(m => m[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
+          .filter(t => t.length >= 40);
+        summary = paras[0];
+      }
+      if (summary) item.summary = summary.slice(0, 500);
+    } catch { /* fail-open:保持 title 摘要 */ }
+  }
+}
+
+// ── 单站编排 ─────────────────────────────────────────────────────
+async function processSite(site, cfg, deps, paths) {
+  const { nowFn } = deps;
+  const t0 = nowFn();
+  const siteDeadline = t0 + SITE_BUDGET_MS;
+  const lookbackHours = cfg.lookbackHours ?? DEFAULT_LOOKBACK_HOURS;
+  const llmEnabled = typeof deps.callLLMFn === 'function';
+
+  try {
+    const rules = await loadRules(site, deps, paths);
+
+    const entryBudget = Math.max(0, Math.min(site.entryTimeoutMs ?? 12000, siteDeadline - nowFn()));
+    const entry = await fetchEntry(site, deps, entryBudget);
+    if (!entry.ok) {
+      console.error(`[AUTOHEAL] ${site.id} 入口失败: ${entry.reason}${entry.detail ? ` (${entry.detail})` : ''}`);
+      console.error(`[AUTOHEAL] ${site.id} L0=skip L1=no fresh=0 queued=no`);
+      return [];
+    }
+
+    if (!checkIdentity(site, entry.finalUrl, entry.html)) {
+      console.error(`[SOURCE-DISCOVERY-FAIL] ${site.id} finalUrl=${entry.finalUrl}`);
+      console.error(`[AUTOHEAL] ${site.id} L0=skip L1=no fresh=0 queued=no`);
+      return [];
+    }
+
+    const { evaluated, winner } = runL0(entry.html, rules, site, nowFn, entry.finalUrl);
+
+    if (winner) {
+      const fresh = filterFreshItems(winner.validated.items, lookbackHours, nowFn());
+      console.error(`[AUTOHEAL] ${site.id} L0=ok L1=no fresh=${fresh.length} queued=no`);
+      await enrichSummaries(fresh, site, deps, siteDeadline);
+      return fresh;
+    }
+
+    const l0Verdict = evaluated[0]?.validated.verdict ?? 'empty';
+
+    // ── L0 全变体失败,但未配置 LLM → 只告警,不调 L1、不入队 ──
+    if (!llmEnabled) {
+      console.error(`[AUTOHEAL] ${site.id} L0=${l0Verdict} L1/heal 未启用(未配置 LLM)`);
+      return [];
+    }
+
+    // ── L0 全变体失败 → L1 剩余预算内直抽兜底 ──
+    const htmlSha = sha256Hex(entry.html);
+    const remainingBudget = Math.max(0, siteDeadline - nowFn());
+    const l1 = await extractByLLM(entry.html, site, {
+      deadline: remainingBudget,
+      fetchFn: deps.fetchFn,
+      callLLMFn: deps.callLLMFn,
+      nowFn: deps.nowFn,
+    });
+
+    const l1Ok = l1.verdict === 'ok' && l1.items.length > 0;
+    const type = l1Ok ? 'heal' : 'observe';
+    const baselineItems = l1Ok ? l1.items : [];
+    const reason = l1Ok ? 'l1_extracted' : (l1.reasons?.[0]?.reason || 'l1_empty');
+
+    const queued = await enqueueHealEvent({ site, htmlSha, html: entry.html, rules, type, baselineItems, reason, deps, paths });
+
+    const fresh = l1Ok ? filterFreshItems(baselineItems, lookbackHours, nowFn()) : [];
+    console.error(
+      `[AUTOHEAL] ${site.id} L0=${l0Verdict} L1=${l1Ok ? 'used' : 'no'} fresh=${fresh.length} queued=${queued ? type : 'no'}`
+    );
+    return fresh;
+  } catch (e) {
+    console.error(`[AUTOHEAL] ${site.id} 未预期异常(fail-open): ${e?.message}`);
+    return [];
+  }
+}
+
+/**
+ * 逐站跑一遍自愈解析器管线(L0→L1→入队)。绝不抛出,单站故障不影响其他站。
+ *
+ * @param {Array<object>|Record<string,object>} contracts  站点契约集合(数组或 id→契约映射)
+ * @param {{lookbackHours?: number, stateDir?: string}} [cfg]
+ * @param {{fetchFn?, callLLMFn?, nowFn?, readStateFn?, writeStateFn?}} [deps]
+ *   callLLMFn 未传 → 纯 L0 模式:解析失败只告警,不兜底、不入队(见文件头「无 LLM 降级档」)。
+ * @returns {Promise<Array<{title,url,publishedAt,summary,source}>>}
+ */
+export async function runMonitor(contracts, cfg = {}, deps = {}) {
+  const sites = normalizeContracts(contracts);
+  const paths = resolveStatePaths(cfg.stateDir);
+  const resolvedDeps = {
+    fetchFn: deps.fetchFn ?? fetch,
+    callLLMFn: deps.callLLMFn, // 未传 → 纯 L0 降级档,见 processSite
+    nowFn: deps.nowFn ?? Date.now,
+    readStateFn: deps.readStateFn ?? defaultReadState,
+    writeStateFn: deps.writeStateFn ?? defaultWriteState,
+  };
+
+  const results = await Promise.all(
+    sites.map(site =>
+      processSite(site, cfg, resolvedDeps, paths).catch(e => {
+        console.error(`[AUTOHEAL] ${site.id} 未预期异常(顶层兜底,fail-open): ${e?.message}`);
+        return [];
+      })
+    )
+  );
+  return results.flat();
+}
