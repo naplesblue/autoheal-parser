@@ -63,28 +63,45 @@ export function validateContract(contract) {
   const label = typeof id === 'string' && id ? `'${id}'` : '(缺少 id)';
   const fail = (msg) => { throw new Error(`contract ${label} ${msg}`); };
 
+  // 纯 origin 校验:下游全是与 `new URL(x).origin` 的等值比较(checkIdentity/文章归属),
+  // 带路径/尾斜杠的"origin"永远比不中,表现为整站条目静默丢弃——必须在入口拦下。
+  const requirePureOrigin = (value, fieldDesc) => {
+    let parsed;
+    try {
+      parsed = new URL(value);
+    } catch {
+      fail(`的 ${fieldDesc} 不是合法 URL,得到 ${JSON.stringify(value)}`);
+    }
+    if (parsed.origin !== value) {
+      fail(`的 ${fieldDesc} 应为纯 origin(如 ${JSON.stringify(parsed.origin)},无路径/尾斜杠),得到 ${JSON.stringify(value)}`);
+    }
+  };
+
   if (typeof contract?.id !== 'string' || !contract.id) fail('缺少必填字段 id,应为非空 string');
   if (typeof contract.entryOrigin !== 'string' || !contract.entryOrigin) fail('缺少必填字段 entryOrigin,应为非空 string');
-  try {
-    new URL(contract.entryOrigin);
-  } catch {
-    fail(`的 entryOrigin 不是合法 URL,得到 ${JSON.stringify(contract.entryOrigin)}`);
-  }
+  requirePureOrigin(contract.entryOrigin, 'entryOrigin');
   if (typeof contract.entryPath !== 'string') fail('缺少必填字段 entryPath,应为 string');
 
   if (!Array.isArray(contract.articleOrigins) || contract.articleOrigins.length === 0) {
     fail('的 articleOrigins 应为非空数组');
   }
   for (const origin of contract.articleOrigins) {
-    try {
-      new URL(origin);
-    } catch {
-      fail(`的 articleOrigins 里 ${JSON.stringify(origin)} 不是合法 URL`);
-    }
+    requirePureOrigin(origin, `articleOrigins 里 ${JSON.stringify(origin)}`);
   }
 
   if (!(contract.articlePathRule instanceof RegExp)) {
     fail(`的 articlePathRule 应为 RegExp,得到 ${typeof contract.articlePathRule}`);
+  }
+  if (contract.articlePathRule.global || contract.articlePathRule.sticky) {
+    // g/y 标志让 .test() 携带 lastIndex 状态,同一 RegExp 实例逐条目复用时合法条目会交替失败
+    fail(`的 articlePathRule 不允许带 g/y 标志(lastIndex 状态会让逐条目 .test() 交替失败),得到 /${contract.articlePathRule.source}/${contract.articlePathRule.flags}`);
+  }
+
+  if (contract.entryTimeoutMs !== undefined) {
+    // 可选字段;非有限正数(如字符串)会让 monitor 的预算算出 NaN,超时轮询永不触发
+    if (typeof contract.entryTimeoutMs !== 'number' || !Number.isFinite(contract.entryTimeoutMs) || contract.entryTimeoutMs <= 0) {
+      fail(`的 entryTimeoutMs 应为有限正数(毫秒)或缺省,得到 ${JSON.stringify(contract.entryTimeoutMs)}`);
+    }
   }
 
   if (!VALID_FETCH_METHODS.includes(contract.fetchMethod)) {
@@ -112,12 +129,31 @@ export function validateContract(contract) {
   if (!Array.isArray(contract.seedRules.variants) || contract.seedRules.variants.length === 0) {
     fail('的 seedRules.variants 应为非空数组');
   }
+  const VALID_FIELD_ATTRS = ['text', 'href', 'nearest-date'];
   contract.seedRules.variants.forEach((variant, i) => {
     if (typeof variant?.layoutId !== 'string' || !variant.layoutId) {
       fail(`的 seedRules.variants[${i}] 缺少 layoutId,应为非空 string`);
     }
     if (typeof variant?.itemSelector !== 'string' || !variant.itemSelector) {
       fail(`的 seedRules.variants[${i}] 缺少 itemSelector,应为非空 string`);
+    }
+    // fields 形状:坏 sel/attr 不在这拦的话,会在 rule_parse 深处抛错或静默取空串,
+    // 被 fail-open 吞成"这个站一直空跑"——正是本模块头注释声明要避免的失败形态。
+    if (!variant?.fields || typeof variant.fields !== 'object') {
+      fail(`的 seedRules.variants[${i}] 缺少 fields,应为 { title, url, date } 形状的 object`);
+    }
+    for (const key of ['title', 'url', 'date', 'summary']) {
+      const spec = variant.fields[key];
+      if (spec === undefined) {
+        if (key === 'summary') continue; // summary 可选,缺省降级为 title
+        fail(`的 seedRules.variants[${i}] 缺少 fields.${key},应为 { sel, attr }`);
+      }
+      if (typeof spec?.sel !== 'string' || !spec.sel) {
+        fail(`的 seedRules.variants[${i}] 的 fields.${key}.sel 应为非空 string(CSS 选择器或 '.'),得到 ${JSON.stringify(spec?.sel)}`);
+      }
+      if (!VALID_FIELD_ATTRS.includes(spec?.attr)) {
+        fail(`的 seedRules.variants[${i}] 的 fields.${key}.attr 应 ∈ [${VALID_FIELD_ATTRS.join(', ')}],得到 ${JSON.stringify(spec?.attr)}`);
+      }
     }
   });
 
