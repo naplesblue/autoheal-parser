@@ -42,6 +42,8 @@ const REGRESSION_MAX_ENTRIES_PER_LAYOUT = 5;
 const REGRESSION_MAX_LAYOUTS_PER_SITE = 2;
 const LLM_MAX_TOKENS = 2000;
 const HTML_TRUNCATE_BYTES = 30 * 1024;
+const LOCK_STALE_MS = 10 * 60_000; // 10 分钟无更新的锁视为陈死进程(崩溃/被 kill),可安全抢占
+const LOCK_FILE_NAME = '.heal.lock';
 
 const HEAL_SYS_PROMPT = `你是网页结构选择器修复器。给定一个博客/新闻列表页的 HTML 快照、现行解析规则、以及规则失效原因,
 提出修复后的规则。只产选择器/字段映射数据,严禁输出任何可执行代码(JS/正则以外的逻辑)。
@@ -87,6 +89,56 @@ function resolveDeps(deps = {}) {
     writeStateFn: deps.writeStateFn ?? defaultWriteState,
     notifyFn: deps.notifyFn ?? defaultNotify,
   };
+}
+
+// ── 单进程假设 + lockfile 兜底 ───────────────────────────────────
+// healPendingEvents 假设单进程运行(cron 不重叠调度)。真出现多进程并发(部署失误/
+// cron 卡住重叠触发)时,两个进程各自 load→mutate→save 规则/队列文件,后写覆盖先写,
+// 与 monitor.mjs 的多站竞态是同一类问题,但这里发生在进程级,DI 抽象覆盖不到(见
+// README「状态目录运维」)。用一个内容为 {pid,ts} 的 lockfile 兜底:存在且未超时
+//(LOCK_STALE_MS)→ 本轮直接跳过并告警,不动任何状态;超时(持锁进程大概率已崩溃/被杀,
+// 没能走到 finally 清理)→ 视为陈死锁,可安全抢占。
+//
+// 只在「确实使用默认真实磁盘 readStateFn/writeStateFn」时才启用——测试注入内存版
+// I/O 时天然跳过(与 monitor.mjs 的快照淘汰用同一判断手法),不会让单测意外去碰
+// 真实文件系统上的锁文件。
+function lockFilePath(stateDir) {
+  return path.join(resolveStatePaths(stateDir).stateDir, LOCK_FILE_NAME);
+}
+
+function acquireLock(stateDir, nowMs) {
+  const lockPath = lockFilePath(stateDir);
+  try {
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  } catch { /* 目录已存在或创建失败,后续写锁会如实报错 */ }
+
+  try {
+    const existingRaw = fs.readFileSync(lockPath, 'utf-8');
+    const existing = JSON.parse(existingRaw);
+    const age = nowMs - (existing?.ts ?? 0);
+    if (Number.isFinite(age) && age < LOCK_STALE_MS) {
+      return { acquired: false, lockPath: null, holder: existing };
+    }
+    console.error(`[AUTOHEAL] 发现陈死 heal 锁(pid=${existing?.pid ?? '?'}, ${Math.round(age / 1000)}s 前),抢占`);
+  } catch {
+    // 不存在 / 不可读 / 内容损坏 → 视为无锁,正常获取
+  }
+
+  try {
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, ts: nowMs }), 'utf-8');
+    return { acquired: true, lockPath };
+  } catch (e) {
+    // 写锁本身失败(如状态目录不可写)不该阻塞治愈——fail-open,只告警
+    console.error(`[AUTOHEAL] heal 锁写入失败(忽略,本轮不加锁保护): ${e.message}`);
+    return { acquired: true, lockPath: null };
+  }
+}
+
+function releaseLock(lockPath) {
+  if (!lockPath) return;
+  try {
+    fs.unlinkSync(lockPath);
+  } catch { /* 已被清理或从未成功创建,忽略 */ }
 }
 
 // ── 规则文件(全站 { [siteId]: {version, variants, prev?} }) ────────
@@ -381,10 +433,23 @@ async function validateCandidate({ stateDir, site, event, newVariant, snapshotHt
 }
 
 // ── 通知 ─────────────────────────────────────────────────────────
+// 通知永远是流程最后一步、且失败只记日志,绝不因为通知失败而回滚已经落盘的规则/
+// 已经写下的事件终态——通知只是「告诉人类发生了什么」,不是发布事务的一部分。
+// 不用 safeNotify 包裹的话,notifyFn 抛出的异常会被 processEvent 外层的 try/catch
+// 当成「本次处理失败」重新走 failAttempt(消耗一次 attempts、状态退回 pending),
+// 但此时规则其实已经成功发布——回滚不了、也不该回滚,只会让事件状态和真实世界不一致。
+async function safeNotify(notifyFn, message) {
+  try {
+    await notifyFn(message);
+  } catch (e) {
+    console.error(`[AUTOHEAL] notifyFn 调用失败(忽略,不影响已发布的规则/事件状态): ${e?.message}`);
+  }
+}
+
 async function sendFailureNotify(event, notifyFn) {
   const reason = event.lastFailReason || event.failReason || 'unknown';
   const msg = `⚠️ [${event.siteId}] 治愈失败(终态)\nsnapshotPath: ${event.snapshotPath}\nreason: ${reason}`;
-  await notifyFn(msg);
+  await safeNotify(notifyFn, msg);
 }
 
 async function sendSuccessNotify({ site, siteRulesNow, newVariant, newVersion }, notifyFn) {
@@ -394,12 +459,12 @@ async function sendSuccessNotify({ site, siteRulesNow, newVariant, newVersion },
     `旧 itemSelector: ${oldSelector}\n` +
     `新 itemSelector: ${newVariant.itemSelector}\n` +
     `新版本: v${newVersion}(layoutId=${newVariant.layoutId})`;
-  await notifyFn(msg);
+  await safeNotify(notifyFn, msg);
 }
 
 async function sendEscalationNotify(siteId, count, notifyFn) {
   const msg = `🔁 [${siteId}] 7 天内已治愈 ${count} 次,站点可能不稳定,建议人工介入`;
-  await notifyFn(msg);
+  await safeNotify(notifyFn, msg);
 }
 
 // ── 失败记录(退避/终态) ─────────────────────────────────────────
@@ -494,21 +559,38 @@ async function processEvent(event, ctx) {
     return failAttempt(event, notifyFn, `validation_failed:${validation.reason}`, now);
   }
 
-  // ── 发布 ──
+  // ── 发布:严格排序,规则文件在整个过程中零改动直到最后一刻才提交 ──
+  // 1) 回归归档写入优先于任何规则改动——失败就退避重试,rulesObj 连内存态都不碰
+  //   (下面全程操作的是本地副本 publishedSiteRules,不是 rulesObj 本身)。
+  try {
+    await archiveRegression({ stateDir, site, newLayoutId, event, snapshotHtml, items: validation.items, deps, now });
+  } catch (e) {
+    return failAttempt(event, notifyFn, `archive_failed:${e.message}`, now);
+  }
+
+  // 2) 规则+事件状态"一次性提交":两个文件没法真原子(队列由 healPendingEvents 统一
+  //   最后落盘,规则在这里立刻落盘),但顺序保证——规则先落盘成功,事件才允许转 healed;
+  //   规则落盘失败 → 退避重试,rulesObj 不残留半成品(副本操作,成功才赋回)。
   const newVersion = siteRulesNow.version + 1;
-  rulesObj[site.id] = {
+  const publishedSiteRules = {
     version: newVersion,
     variants: [newVariant, ...siteRulesNow.variants],
     prev: { version: siteRulesNow.version, variants: siteRulesNow.variants },
   };
-
-  await archiveRegression({ stateDir, site, newLayoutId, event, snapshotHtml, items: validation.items, deps, now });
+  const candidateRulesObj = { ...rulesObj, [site.id]: publishedSiteRules };
+  try {
+    await saveRulesFile(candidateRulesObj, deps, resolveStatePaths(stateDir));
+  } catch (e) {
+    return failAttempt(event, notifyFn, `rules_persist_failed:${e.message}`, now);
+  }
+  rulesObj[site.id] = publishedSiteRules; // 落盘成功才赋回共享 rulesObj,供同批次其余事件读到最新版本
 
   event.status = 'healed';
   event.candidateLayoutId = newLayoutId;
   event.healedAt = new Date(now).toISOString();
   event.publishedVersion = newVersion;
 
+  // 3) 通知最后发,失败只记日志(safeNotify 内部处理),绝不回滚已发布的规则/已写下的终态
   await sendSuccessNotify({ site, siteRulesNow, newVariant, newVersion }, notifyFn);
   event.status = 'acked';
 
@@ -523,16 +605,39 @@ async function processEvent(event, ctx) {
 // ── 主入口 ───────────────────────────────────────────────────────
 /**
  * 消费治愈队列里到期的 type='heal' 事件,跑完整治愈流程。永不抛出。
+ *
+ * 规则文件的写入不再在这里批量兜底保存——每个成功治愈的事件在 processEvent 内部
+ * 落盘成功后才把状态转 healed(见「发布」一节),所以这里的收尾只需要保存队列
+ * (attempts/backoff/终态这些记账,不管本轮各事件成败与否都要如实持久化)。
+ *
  * @param {Array<object>|Record<string,object>} contracts  站点契约集合(数组或 id→契约映射),
  *   须与传给 runMonitor 的是同一份来源
  * @param {{stateDir?: string}} [cfg]
  * @param {{fetchFn?, callLLMFn?, nowFn?, readStateFn?, writeStateFn?, notifyFn?}} [deps]
- * @returns {Promise<{processed:number, healed:number, failed:number, retrying:number, skipped:number}>}
+ * @returns {Promise<{processed:number, healed:number, failed:number, retrying:number, skipped:number, lockSkipped?:boolean}>}
  */
 export async function healPendingEvents(contracts, cfg = {}, deps = {}) {
   const resolvedDeps = resolveDeps(deps);
   const paths = resolveStatePaths(cfg.stateDir);
   const summary = { processed: 0, healed: 0, failed: 0, retrying: 0, skipped: 0 };
+
+  // 单进程假设 + lockfile 兜底(见上方 acquireLock 注释):只在真用默认磁盘 I/O 时启用,
+  // 测试注入的内存版 readStateFn/writeStateFn 天然跳过,不碰真实状态目录。
+  const usingRealDisk = resolvedDeps.readStateFn === defaultReadState && resolvedDeps.writeStateFn === defaultWriteState;
+  let lock = { acquired: true, lockPath: null };
+  let exitHandler = null;
+  if (usingRealDisk) {
+    lock = acquireLock(cfg.stateDir, resolvedDeps.nowFn());
+    if (!lock.acquired) {
+      console.error(`[AUTOHEAL] heal 已有进程持锁(pid=${lock.holder?.pid ?? '?'}),本轮跳过,不动任何状态`);
+      summary.lockSkipped = true;
+      return summary;
+    }
+    if (lock.lockPath) {
+      exitHandler = () => releaseLock(lock.lockPath);
+      process.once('exit', exitHandler);
+    }
+  }
 
   try {
     const queue = await loadQueueFile(resolvedDeps, paths);
@@ -563,10 +668,17 @@ export async function healPendingEvents(contracts, cfg = {}, deps = {}) {
       else summary.retrying++;
     }
 
+    // 只保存队列——规则已经在每个成功事件里各自落盘,这里不再无条件重复保存
+    //(旧 bug:外层无条件 saveRulesFile 会把某个事件处理中途失败前已被内存态修改的
+    // rulesObj 一并落盘,发布出验证没通过的规则)。
     await saveQueueFile(queue, resolvedDeps, paths);
-    await saveRulesFile(rulesObj, resolvedDeps, paths);
   } catch (e) {
     console.error(`[AUTOHEAL] healPendingEvents 顶层异常(fail-open): ${e?.message}`);
+  } finally {
+    if (usingRealDisk) {
+      releaseLock(lock.lockPath);
+      if (exitHandler) process.removeListener('exit', exitHandler);
+    }
   }
 
   return summary;

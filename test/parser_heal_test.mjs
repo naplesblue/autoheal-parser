@@ -464,3 +464,83 @@ test('标题对齐: 候选标题粘连日期(⊋基线) → title_alignment 拒�
   const rulesAfter = store.files.has(PATHS.rulesPath) ? JSON.parse(store.files.get(PATHS.rulesPath)) : {};
   assert.equal(rulesAfter[SITE_ID]?.version ?? SEED_VERSION, SEED_VERSION, '规则版本不得变化');
 });
+
+// ── ⑪ 归档写入失败(评审复现):严格排序下,规则必须零改动、事件按普通失败退避重试 ──
+// 旧实现是「先改内存 rulesObj → 再写回归归档 → 外层无条件保存 rulesObj」:归档写入
+// 失败时,已经被修改的 rulesObj 依然会被外层 catch 之外的无条件 saveRulesFile 落盘,
+// 发布出一条从未真正通过完整发布流程的规则。新实现把归档写入挪到规则改动之前,失败
+// 直接退避重试,rulesObj 全程不碰。
+test('归档写入失败: archiveRegression 写入抛错 → 规则版本不变(仍=seed),事件 pending+attempts=1', async () => {
+  const store = makeMemoryStore();
+  const notify = makeNotifyRecorder();
+  const snapshotHtml = pageHtml([
+    { url: 'https://cdn.example-blog.test/posts/post-a', title: '文章A完整标题', date: '2026-07-15' },
+    { url: 'https://cdn.example-blog.test/posts/post-b', title: '文章B完整标题', date: '2026-07-16' },
+  ]);
+  store.files.set('/fake/snapshot-1.html', snapshotHtml);
+  const event = makeHealEvent();
+  store.files.set(PATHS.queuePath, JSON.stringify([event]));
+
+  const callLLMFn = stubCallLLM({ itemSelector: NEW_LAYOUT_SELECTOR, excludeHrefs: ['https://cdn.example-blog.test/posts'], fields: NEW_LAYOUT_FIELDS });
+
+  // 归档目录(heal-regression/)下的写入一律抛错,模拟磁盘故障/权限问题;队列/规则路径的写入照常放行。
+  const failingWriteStateFn = async (p, content) => {
+    if (p.includes('heal-regression')) throw new Error('disk full (simulated)');
+    store.files.set(p, content);
+  };
+
+  const summary = await healPendingEvents(CONTRACTS, { stateDir: STATE_DIR }, {
+    nowFn: () => FIXED_NOW,
+    readStateFn: store.readStateFn,
+    writeStateFn: failingWriteStateFn,
+    callLLMFn,
+    notifyFn: notify.notifyFn,
+  });
+
+  assert.equal(summary.healed, 0);
+  assert.equal(summary.retrying, 1);
+
+  const queue = JSON.parse(store.files.get(PATHS.queuePath));
+  assert.equal(queue[0].status, 'pending');
+  assert.equal(queue[0].attempts, 1);
+  assert.match(queue[0].lastFailReason, /^archive_failed:/);
+
+  const rulesRaw = store.files.get(PATHS.rulesPath);
+  const rules = rulesRaw ? JSON.parse(rulesRaw) : {};
+  assert.equal(rules[SITE_ID]?.version ?? SEED_VERSION, SEED_VERSION, 'persistedRuleVersion 仍应=seed,归档失败时规则零改动');
+  assert.equal(notify.calls.length, 0, '中途重试不该发终态通知');
+});
+
+// ── ⑫ 通知失败(评审复现):规则已发布、事件已 healed,不因通知失败被回滚 ──
+test('通知失败: notifyFn 抛错 → 规则已发布(version+1)且事件仍是 healed/acked,不回滚', async () => {
+  const store = makeMemoryStore();
+  const snapshotHtml = pageHtml([
+    { url: 'https://cdn.example-blog.test/posts/post-a', title: '文章A完整标题', date: '2026-07-15' },
+    { url: 'https://cdn.example-blog.test/posts/post-b', title: '文章B完整标题', date: '2026-07-16' },
+  ]);
+  store.files.set('/fake/snapshot-1.html', snapshotHtml);
+  const event = makeHealEvent();
+  store.files.set(PATHS.queuePath, JSON.stringify([event]));
+
+  const callLLMFn = stubCallLLM({ itemSelector: NEW_LAYOUT_SELECTOR, excludeHrefs: ['https://cdn.example-blog.test/posts'], fields: NEW_LAYOUT_FIELDS });
+  const throwingNotifyFn = async () => { throw new Error('webhook unreachable (simulated)'); };
+
+  const summary = await healPendingEvents(CONTRACTS, { stateDir: STATE_DIR }, {
+    nowFn: () => FIXED_NOW,
+    readStateFn: store.readStateFn,
+    writeStateFn: store.writeStateFn,
+    callLLMFn,
+    notifyFn: throwingNotifyFn,
+  });
+
+  assert.equal(summary.healed, 1, '通知失败不该把本次处理算成失败');
+  assert.equal(summary.failed, 0);
+  assert.equal(summary.retrying, 0);
+
+  const queue = JSON.parse(store.files.get(PATHS.queuePath));
+  assert.equal(queue[0].status, 'acked', '事件应停留在已发布的终态,不因通知失败被打回 pending');
+  assert.equal(queue[0].attempts, 0, '通知失败不消耗 attempts(不是一次治愈失败)');
+
+  const rules = JSON.parse(store.files.get(PATHS.rulesPath));
+  assert.equal(rules[SITE_ID].version, SEED_VERSION + 1, '规则已发布,不因通知失败回滚');
+});
