@@ -115,17 +115,17 @@ const summary = await healPendingEvents([contract], { stateDir: './state' }, {
 ```js
 export const contract = {
   id: 'example-news',                          // 站点标识,状态文件按这个 id 分区存
-  entryOrigin: 'https://www.example.com',       // 列表页去哪抓;fetch 最终 origin 必须仍在这里
+  entryOrigin: 'https://www.example.com',       // 列表页去哪抓;必须是纯 origin(无路径/尾斜杠),fetch 最终 origin 必须仍在这里
   entryPath: '/news',                           // 与 entryOrigin 拼成完整入口 URL
-  articleOrigins: ['https://www.example.com'],  // 文章 URL 允许的 origin 白名单(可与入口跨域)
-  articlePathRule: /^\/news\/[a-z0-9-]+$/,      // 文章 path 必须满足的正则;裸目录页应该不匹配
+  articleOrigins: ['https://www.example.com'],  // 文章 URL 允许的 origin 白名单(纯 origin;可与入口跨域)
+  articlePathRule: /^\/news\/[a-z0-9-]+$/,      // 文章 path 必须满足的正则;裸目录页应该不匹配;不允许 g/y 标志
   fetchMethod: 'plain-fetch',                   // 当前只支持 plain-fetch(直接 fetch 拿到手即可解)
   uaContract: 'Mozilla/5.0 ...',                // 固定 UA,避免被识别成爬虫走了不同渲染路径
   identityMarker: {                             // 独立于解析规则的身份判定(标题包含关键词)——
     type: 'title-contains',                     // 用来分辨「源本身错了」(改版/重定向到别的站)
     value: 'Newsroom',                          // 和「规则坏了」(还是这个站,选择器过期了)
   },
-  entryTimeoutMs: 12000,                        // 入口 fetch 独立超时
+  entryTimeoutMs: 12000,                        // 入口 fetch 独立超时(可选;传了必须是有限正数毫秒)
   source: 'example-news',                       // 落进产出条目的 source 字段
   seedRules: {
     version: 1,
@@ -238,13 +238,16 @@ const items = await runMonitor([contract], { stateDir: './state', enrichSummarie
 | `parser-heal-queue.json` | 治愈/观测事件队列(pending/healed/acked/failed) | 建议备份,丢了会丢失待治愈事件和历史治愈记录 |
 | `heal-snapshots/` | 触发治愈/观测事件时的原始 HTML 快照(每站最近 5 份,按 mtime 淘汰) | 可不备份,是治愈过程的输入留痕,丢了只影响"事后能不能复查这次失效长什么样" |
 | `heal-regression/` | 每站每 layoutId 最近几份历史条目快照,治愈发布前的回归重放用 | 建议备份——丢了新规则会失去"不能引入历史回归"这道验证闸的记忆 |
-| `.heal.lock` | 治愈进程锁(pid + 时间戳) | 不要备份/不要手工创建;正常运行时是短生命周期文件 |
+| `.heal.lock` | 治愈进程锁(pid + 时间戳 + 随机 owner token) | 不要备份/不要手工创建;正常运行时是短生命周期文件 |
 
 **单进程假设**:`healPendingEvents` 假设同一时间只有一个进程在跑(cron 调度不重叠)。
-真出现多进程并发(部署失误、cron 卡住导致重叠触发)时,`.heal.lock` 兜底:一个进程
-持锁运行期间,另一个进程发现锁存在且未超时(10 分钟)会直接跳过本轮、不动任何状态,
-只打一条告警日志;超过 10 分钟未更新的锁视为陈死进程(崩溃/被 kill 未走到清理),
-新进程会抢占。这套 lockfile 只在**默认真实磁盘 I/O** 下生效——测试或你自己注入
+真出现多进程并发(部署失误、cron 卡住导致重叠触发)时,`.heal.lock` 兜底:锁用独占
+创建(`wx`)原子获取;一个进程持锁运行期间,另一个进程发现锁存在且未超时(10 分钟)
+会直接跳过本轮、不动任何状态,只打一条告警日志。持锁进程每处理完一个事件会刷新锁的
+时间戳(心跳),所以合法的长时间运行不会被误判;超过 10 分钟**无心跳**的锁才视为
+陈死进程(崩溃/被 kill 未走到清理),新进程会抢占。释放和心跳都校验锁内的随机
+owner token——迟到的旧持有者不会误删或偷回抢占者的锁。这套 lockfile 只在
+**默认真实磁盘 I/O** 下生效——测试或你自己注入
 `readStateFn`/`writeStateFn`(比如指向数据库而不是文件系统)时天然跳过,你需要自己
 处理并发语义。`runMonitor` 没有等价的进程级锁——它假设多站是同一进程内的并发
 (`Promise.all`),不是跨进程并发;如果你把采集也拆成多进程跑,需要自己加锁。
@@ -335,7 +338,7 @@ healPendingEvents 入口处的校验)、rollbackSite 是 fail-loud**——配置
 |---|---|---|---|
 | `runMonitor(contracts, cfg?, deps?)` | `contracts`: 数组或 id→契约映射。`cfg`: `{lookbackHours=36, stateDir='./state', enrichSummaries=false}`。`deps`: `{fetchFn, callLLMFn, nowFn, readStateFn, writeStateFn}`,均可选 | `Promise<Array<{title,url,publishedAt,summary,source}>>`(所有站 fresh 条目拼接) | 契约形状不合法(如 `articlePathRule` 不是 `RegExp`)、`id` 重复 → 入口直接 `throw`,不碰任何状态文件。单站运行时故障(网络/解析/L1)→ fail-open,该站返回空数组,不影响其他站,不抛 |
 | `healPendingEvents(contracts, cfg?, deps?)` | 同上,外加 `deps.notifyFn` | `Promise<{processed,healed,failed,retrying,skipped,lockSkipped?}>` | 契约形状不合法 → 入口直接 `throw`(先于拿锁/碰状态文件)。运行时:单事件处理异常按失败重试计入 `retrying`/`failed`,函数本身不抛;若检测到另一进程持有未超时的 `.heal.lock`,直接跳过本轮(`lockSkipped:true`),不动任何状态 |
-| `validateParsedItems(rawItems, contract, opts?)` | `rawItems`: 解析器原始产出。`contract`: `{articleOrigins,articlePathRule,source}`。`opts.now` 可选 | `{items, verdict:'ok'\|'empty'\|'invalid', reasons}` | 纯函数,不抛。`rawItems` 空 → `verdict:'empty'`(合法状态,非故障);全部条目都不合法 → `verdict:'invalid'`;超出扫描上限(100 条)或产出上限(10 条,按 `publishedAt` 降序排序后再截断)的条目记入 `reasons`,不影响其余条目 |
+| `validateParsedItems(rawItems, contract, opts?)` | `rawItems`: 解析器原始产出。`contract`: `{articleOrigins,articlePathRule,source}`。`opts.now` 可选 | `{items, verdict:'ok'\|'empty'\|'invalid', reasons}` | 纯函数,不抛。`rawItems` 空 → `verdict:'empty'`(合法状态,非故障);全部条目都不合法 → `verdict:'invalid'`;超出扫描上限(1000 条,防病态页面的宽松兜底)或产出上限(10 条,按 `publishedAt` 降序排序后再截断)的条目记入 `reasons`,不影响其余条目 |
 | `extractByLLM(html, contract, opts?)` | `opts`: `{deadline=20000, fetchFn, callLLMFn, nowFn}` | `Promise<{items, verdict, reasons}>` | 不抛。`callLLMFn` 未传/deadline 耗尽/LLM 调用失败/JSON 解析失败 → 均返回 `verdict:'empty'` 或 `'invalid'` 并在 `reasons[0].reason` 说明原因,绝不抛出 |
 | `getStatus(contracts, cfg?, deps?)` | 同 `runMonitor` | `Promise<{sites, queue, regression}>`——各站规则版本/layoutId/是否有 prev/最近治愈时间;队列各状态计数;各站回归归档 layout 数 | 只读,不抛(内部读文件失败按空状态处理) |
 | `rollbackSite(siteId, cfg?, deps?)` | `siteId`: string | `Promise<{siteId, fromVersion, toVersion}>` | 该站没有 `prev`(从未成功治愈过,或已经回滚过一次)→ `throw`。回滚后 `prev` 被清空,只能回滚一步,没有多级历史 |
