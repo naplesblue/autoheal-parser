@@ -24,4 +24,4 @@ export {
   regressionHtmlPath,
 } from './parser_heal.mjs';
 export { safeParseJSON } from './json_utils.mjs';
-export { resolveStatePaths, normalizeContracts } from './config_util.mjs';
+export { resolveStatePaths, normalizeContracts, validateContract } from './config_util.mjs';

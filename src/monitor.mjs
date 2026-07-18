@@ -35,7 +35,7 @@ import { applyRuleVariants } from './rule_parse.mjs';
 import { validateParsedItems, filterFreshItems } from './item_contract.mjs';
 import { extractByLLM } from './llm_extract.mjs';
 import { safeFetchFollowRedirects } from './content_probe.mjs';
-import { resolveStatePaths, normalizeContracts } from './config_util.mjs';
+import { resolveStatePaths, normalizeContracts, validateContract } from './config_util.mjs';
 
 const SITE_BUDGET_MS = 35_000;
 const DEFAULT_LOOKBACK_HOURS = 36;
@@ -439,7 +439,8 @@ async function commitCandidates(candidates, deps, paths) {
  * @returns {Promise<Array<{title,url,publishedAt,summary,source}>>}
  */
 export async function runMonitor(contracts, cfg = {}, deps = {}) {
-  const sites = normalizeContracts(contracts);
+  const sites = normalizeContracts(contracts); // 顺带查 id 唯一性,见 config_util.mjs
+  for (const site of sites) validateContract(site); // 契约形状错误在入口直接抛,不 fail-open
   const paths = resolveStatePaths(cfg.stateDir);
   const resolvedDeps = {
     fetchFn: deps.fetchFn ?? fetch,

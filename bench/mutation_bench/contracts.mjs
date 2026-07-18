@@ -32,6 +32,12 @@ export const ORACLE_CONTRACT = {
   articleOrigins: ['https://articles.oracle-blog.test'],
   articlePathRule: /^\/blog\/[a-z0-9][a-z0-9-]*$/, // /blog/<slug>,裸 /blog/ 不匹配
   source: 'oracle-blog',
+  // 治愈面演练直接调 healPendingEvents(见 parser_bench.mjs runOneMutation),入口现在会跑
+  // validateContract——下面几个字段治愈流程本身用不到(不发起入口 fetch),但补全只是为了
+  // 通过契约形状校验,不影响靶场行为。
+  fetchMethod: 'plain-fetch',
+  uaContract: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+  identityMarker: { type: 'title-contains', value: 'Oracle Blog' },
 };
 
 // 治愈面的「旧规则」= oracle 站点的当前 seedRules,template.html 就是按这份规则的

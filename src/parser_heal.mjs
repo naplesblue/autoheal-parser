@@ -30,7 +30,7 @@ import path from 'node:path';
 import { applyRuleVariants } from './rule_parse.mjs';
 import { validateParsedItems } from './item_contract.mjs';
 import { safeParseJSON } from './json_utils.mjs';
-import { resolveStatePaths, normalizeContracts } from './config_util.mjs';
+import { resolveStatePaths, normalizeContracts, validateContract } from './config_util.mjs';
 
 const RECALL_THRESHOLD = 0.8;
 const BACKOFF_MS = [1, 4, 16].map(h => h * 3600_000); // [1h, 4h, 16h]
@@ -617,6 +617,10 @@ async function processEvent(event, ctx) {
  * @returns {Promise<{processed:number, healed:number, failed:number, retrying:number, skipped:number, lockSkipped?:boolean}>}
  */
 export async function healPendingEvents(contracts, cfg = {}, deps = {}) {
+  // 契约形状错误在入口直接抛,不 fail-open——发生在拿锁/碰状态文件之前,配置错了
+  // 不该先污染真实磁盘上的 lockfile。normalizeContracts 顺带查 id 唯一性。
+  for (const site of normalizeContracts(contracts)) validateContract(site);
+
   const resolvedDeps = resolveDeps(deps);
   const paths = resolveStatePaths(cfg.stateDir);
   const summary = { processed: 0, healed: 0, failed: 0, retrying: 0, skipped: 0 };
