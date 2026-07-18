@@ -170,11 +170,11 @@ test('评审复现: 11 条合法条目,最新一条排在 DOM 第 11 位(最后)
   assert.equal(result.reasons[0].url, 'https://cdn.example-blog.test/posts/old-post-9');
 });
 
-// ── 评审复现:Manus 型 108 条原始条目 → 扫描上限截断留痕 ──────────
-test('评审复现: 108 条原始条目(超出 100 条扫描上限)→ 超出部分记 raw_scan_limit_exceeded', () => {
-  const rawItems = Array.from({ length: 108 }, (_, i) => ({
+// ── 评审复现:病态页面 1008 条原始条目 → 扫描上限截断留痕 ──────────
+test('评审复现: 1008 条原始条目(超出 1000 条扫描上限)→ 超出部分记 raw_scan_limit_exceeded', () => {
+  const rawItems = Array.from({ length: 1008 }, (_, i) => ({
     url: `https://cdn.example-blog.test/posts/manus-post-${i}`,
-    title: `Manus 型页面条目占位标题${i}`,
+    title: `病态页面条目占位标题${i}`,
     publishedAt: hoursAgoIso(i), // i 越大越旧,index 0 最新
   }));
 
@@ -183,14 +183,44 @@ test('评审复现: 108 条原始条目(超出 100 条扫描上限)→ 超出部
   assert.equal(result.items.length, 10, 'MAX_ITEMS 截断仍然生效');
 
   const scanTruncated = result.reasons.filter(r => r.reason === 'raw_scan_limit_exceeded');
-  assert.equal(scanTruncated.length, 8, '108 条原始输入,超出 100 条扫描上限的 8 条应如实留痕');
+  assert.equal(scanTruncated.length, 8, '1008 条原始输入,超出 1000 条扫描上限的 8 条应如实留痕');
 
   const maxItemsExceeded = result.reasons.filter(r => r.reason === 'max_items_exceeded');
-  assert.equal(maxItemsExceeded.length, 90, '扫描上限内 100 条全部合法,排序后取最新 10 条,其余 90 条记 max_items_exceeded');
+  assert.equal(maxItemsExceeded.length, 990, '扫描上限内 1000 条全部合法,排序后取最新 10 条,其余 990 条记 max_items_exceeded');
 
   // 产出应是全场最新的 10 条(index 0-9,发布时间最新)
   const producedIndices = result.items.map(i => parseInt(i.url.match(/manus-post-(\d+)/)[1], 10)).sort((a, b) => a - b);
   assert.deepEqual(producedIndices, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+});
+
+// ── 评审复现(第二轮):扫描上限按 DOM 序截断,位置靠后的最新文被丢 ──
+// rawItems 在进入本函数前已经全量物化(rule_parse 无上限展开 querySelectorAll),
+// 100 条的扫描上限省不了 DOM/内存成本,只省了每条几微秒的校验,却会把真实页面
+//(Manus 当前 108 条)里 DOM 位置 >100 的最新文章直接判 raw_scan_limit_exceeded。
+test('评审复现: 150 条合法条目,最新一条排在 DOM 第 150 位 → 仍须进产出 top-10', () => {
+  const rawItems = [
+    ...Array.from({ length: 149 }, (_, i) => ({
+      url: `https://cdn.example-blog.test/posts/tail-old-post-${i}`,
+      title: `尾部旧文章标题占位第${i}篇`,
+      publishedAt: hoursAgoIso(24 + i), // 全部比末位那条旧
+    })),
+    {
+      url: 'https://cdn.example-blog.test/posts/tail-newest-post',
+      title: '排在DOM第150位的最新文章',
+      publishedAt: hoursAgoIso(1), // 全场最新,但 DOM 位置在扫描上限 100 之外
+    },
+  ];
+
+  const result = validateParsedItems(rawItems, contract, { now: NOW });
+  assert.equal(result.verdict, 'ok');
+  assert.ok(
+    result.items.some(i => i.url === 'https://cdn.example-blog.test/posts/tail-newest-post'),
+    'DOM 位置 >100 的最新条目不该被扫描上限按 DOM 序丢弃'
+  );
+  assert.ok(
+    !result.reasons.some(r => r.reason === 'raw_scan_limit_exceeded'),
+    '150 条远低于宽松上限,不该有任何 raw_scan_limit_exceeded'
+  );
 });
 
 test('filterFreshItems:空结果是合法的,不代表故障', () => {

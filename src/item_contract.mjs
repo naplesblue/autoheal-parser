@@ -8,7 +8,10 @@
  */
 
 const MAX_ITEMS = 10;
-const RAW_SCAN_LIMIT = 100; // 原始条目扫描上限(改版/混排页面可能吐几十上百条卡片),超出的记 reasons 不参与验证
+// 原始条目扫描上限:纯粹防病态页面(上千张卡片)撑爆一次校验的宽松兜底。rawItems 进来
+// 前已全量物化,这里省不了 DOM/内存,只省每条微秒级校验——所以上限必须远大于真实页面
+// 体量(实测 Manus 108 条),否则按 DOM 序截断会把位置靠后的最新文章直接丢掉。
+const RAW_SCAN_LIMIT = 1000;
 const TITLE_MIN = 4;
 const TITLE_MAX = 200;
 const FUTURE_TOLERANCE_MS = 24 * 3600_000;
