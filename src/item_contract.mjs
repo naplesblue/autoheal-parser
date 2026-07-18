@@ -8,6 +8,7 @@
  */
 
 const MAX_ITEMS = 10;
+const RAW_SCAN_LIMIT = 100; // 原始条目扫描上限(改版/混排页面可能吐几十上百条卡片),超出的记 reasons 不参与验证
 const TITLE_MIN = 4;
 const TITLE_MAX = 200;
 const FUTURE_TOLERANCE_MS = 24 * 3600_000;
@@ -37,10 +38,21 @@ export function validateParsedItems(rawItems, contract, opts = {}) {
     return { items: [], verdict: 'empty', reasons };
   }
 
-  const seen = new Set();
-  const items = [];
+  // 先扫描上限截断(改版/混排页面可能一次吐几十上百张卡片),超出的记 reasons、
+  // 完全不参与后续验证——这一步与「取最新 10 条」是两件事:这里只是防御性上限,
+  // 不按时间挑选,只是不让极端页面撑爆一次校验。
+  const scanned = rawItems.slice(0, RAW_SCAN_LIMIT);
+  for (const overflow of rawItems.slice(RAW_SCAN_LIMIT)) {
+    reasons.push({ url: overflow?.url, reason: 'raw_scan_limit_exceeded' });
+  }
 
-  for (const raw of rawItems) {
+  // 全量校验(形状/去重),不在这一步做 MAX_ITEMS 截断——截断必须等排序之后再做,
+  // 否则「先截 10 条再按时间挑」会把 DOM 顺序里靠后但发布时间更新的条目挤掉
+  //(置顶旧文/混排页面常见:最新一篇不一定在卡片列表最前面)。
+  const seen = new Set();
+  const valid = [];
+
+  for (const raw of scanned) {
     const rawUrl = raw && raw.url;
     let url;
     try {
@@ -81,21 +93,25 @@ export function validateParsedItems(rawItems, contract, opts = {}) {
       reasons.push({ url: rawUrl, reason: 'duplicate_url' });
       continue;
     }
-
-    if (items.length >= MAX_ITEMS) {
-      reasons.push({ url: rawUrl, reason: 'max_items_exceeded' });
-      continue;
-    }
-
     seen.add(normalized);
+
     const summary = typeof raw.summary === 'string' && raw.summary.trim() ? raw.summary.trim() : title;
-    items.push({
+    valid.push({
       title,
       url: rawUrl,
       publishedAt: raw.publishedAt,
+      publishedAtMs,
       summary,
       source: contract.source,
     });
+  }
+
+  // 按发布时间降序排序(稳定排序,同时间戳保留原 DOM 相对顺序),再截断到 MAX_ITEMS——
+  // 这样置顶旧文/混排页面里靠后的新文不会被 DOM 位置挤掉。
+  valid.sort((a, b) => b.publishedAtMs - a.publishedAtMs);
+  const items = valid.slice(0, MAX_ITEMS).map(({ publishedAtMs, ...item }) => item);
+  for (const overflow of valid.slice(MAX_ITEMS)) {
+    reasons.push({ url: overflow.url, reason: 'max_items_exceeded' });
   }
 
   const verdict = items.length > 0 ? 'ok' : 'invalid';

@@ -136,6 +136,63 @@ test('产出上限 10 条:11 条合法输入 → items 截断为 10,超出的记
   assert.equal(result.reasons[0].reason, 'max_items_exceeded');
 });
 
+// ── 评审复现:先截 10 条再滤新鲜度,漏新文 ──────────────────────
+// 旧实现在遍历 rawItems 的同一趟循环里做 MAX_ITEMS 截断:一旦 items.length 达到 10,
+// 后面所有条目(哪怕发布时间更新)一律被判 max_items_exceeded 丢弃。置顶旧文/混排
+// 页面很常见「最新一篇不在卡片列表最前面」,于是最新文章被 DOM 顺序挤掉、永远进不了
+// 产出。修复后应先做完整校验、按 publishedAt 降序排序,再截断到 10 条。
+test('评审复现: 11 条合法条目,最新一条排在 DOM 第 11 位(最后)→ 产出 10 条仍包含它', () => {
+  // 前 10 条(DOM 位置 0-9)故意比第 11 条(DOM 位置 10)更旧
+  const rawItems = [
+    ...Array.from({ length: 10 }, (_, i) => ({
+      url: `https://cdn.example-blog.test/posts/old-post-${i}`,
+      title: `旧文章标题占位第${i}篇`,
+      publishedAt: hoursAgoIso(24 + i), // 全部比第 11 条旧
+    })),
+    {
+      url: 'https://cdn.example-blog.test/posts/the-newest-post',
+      title: '排在DOM末位的最新文章',
+      publishedAt: hoursAgoIso(1), // 全场最新,但 DOM 位置排在第 11(最后)
+    },
+  ];
+
+  const result = validateParsedItems(rawItems, contract, { now: NOW });
+  assert.equal(result.verdict, 'ok');
+  assert.equal(result.items.length, 10, '仍然只产出 10 条(MAX_ITEMS 不变)');
+  assert.ok(
+    result.items.some(i => i.url === 'https://cdn.example-blog.test/posts/the-newest-post'),
+    'DOM 顺序最后但发布时间最新的条目,不该被排在它前面的旧文挤出产出'
+  );
+  // 挤出去的应该是全场最旧的那条(old-post-9,hoursAgoIso(33)),不是最新那条
+  assert.ok(!result.items.some(i => i.url === 'https://cdn.example-blog.test/posts/old-post-9'));
+  assert.equal(result.reasons.length, 1);
+  assert.equal(result.reasons[0].reason, 'max_items_exceeded');
+  assert.equal(result.reasons[0].url, 'https://cdn.example-blog.test/posts/old-post-9');
+});
+
+// ── 评审复现:Manus 型 108 条原始条目 → 扫描上限截断留痕 ──────────
+test('评审复现: 108 条原始条目(超出 100 条扫描上限)→ 超出部分记 raw_scan_limit_exceeded', () => {
+  const rawItems = Array.from({ length: 108 }, (_, i) => ({
+    url: `https://cdn.example-blog.test/posts/manus-post-${i}`,
+    title: `Manus 型页面条目占位标题${i}`,
+    publishedAt: hoursAgoIso(i), // i 越大越旧,index 0 最新
+  }));
+
+  const result = validateParsedItems(rawItems, contract, { now: NOW });
+  assert.equal(result.verdict, 'ok');
+  assert.equal(result.items.length, 10, 'MAX_ITEMS 截断仍然生效');
+
+  const scanTruncated = result.reasons.filter(r => r.reason === 'raw_scan_limit_exceeded');
+  assert.equal(scanTruncated.length, 8, '108 条原始输入,超出 100 条扫描上限的 8 条应如实留痕');
+
+  const maxItemsExceeded = result.reasons.filter(r => r.reason === 'max_items_exceeded');
+  assert.equal(maxItemsExceeded.length, 90, '扫描上限内 100 条全部合法,排序后取最新 10 条,其余 90 条记 max_items_exceeded');
+
+  // 产出应是全场最新的 10 条(index 0-9,发布时间最新)
+  const producedIndices = result.items.map(i => parseInt(i.url.match(/manus-post-(\d+)/)[1], 10)).sort((a, b) => a - b);
+  assert.deepEqual(producedIndices, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+});
+
 test('filterFreshItems:空结果是合法的,不代表故障', () => {
   const stale = [
     { publishedAt: monthsAgoIso(6) },
