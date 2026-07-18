@@ -34,7 +34,9 @@ autoheal-parser 反过来做:**你先声明契约**——这个站的文章链�
 ```bash
 npm install
 node examples/quickstart.mjs                              # 纯 L0,零依赖零 key
-DEEPSEEK_API_KEY=sk-xxx node examples/quickstart.mjs       # L0 + L1 兜底
+cp .env.example .env && vi .env                            # 填入 DEEPSEEK_API_KEY
+npm run quickstart                                          # L0 + L1 兜底 + 可自愈
+# 或不建 .env 直接行内: DEEPSEEK_API_KEY=sk-xxx npm run quickstart
 ```
 
 ## 三层架构

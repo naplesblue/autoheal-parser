@@ -11,11 +11,11 @@
   },
   "scripts": {
     "test": "node --test",
-    "quickstart": "node examples/quickstart.mjs",
-    "bench": "node bench/parser_bench.mjs"
+    "quickstart": "node --env-file-if-exists=.env examples/quickstart.mjs",
+    "bench": "node --env-file-if-exists=.env bench/parser_bench.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.9"
   },
   "dependencies": {
     "@mozilla/readability": "^0.6.0",
