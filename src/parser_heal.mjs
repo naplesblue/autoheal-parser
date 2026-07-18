@@ -27,6 +27,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { applyRuleVariants } from './rule_parse.mjs';
 import { validateParsedItems } from './item_contract.mjs';
 import { safeParseJSON } from './json_utils.mjs';
@@ -95,9 +96,12 @@ function resolveDeps(deps = {}) {
 // healPendingEvents 假设单进程运行(cron 不重叠调度)。真出现多进程并发(部署失误/
 // cron 卡住重叠触发)时,两个进程各自 load→mutate→save 规则/队列文件,后写覆盖先写,
 // 与 monitor.mjs 的多站竞态是同一类问题,但这里发生在进程级,DI 抽象覆盖不到(见
-// README「状态目录运维」)。用一个内容为 {pid,ts} 的 lockfile 兜底:存在且未超时
-//(LOCK_STALE_MS)→ 本轮直接跳过并告警,不动任何状态;超时(持锁进程大概率已崩溃/被杀,
-// 没能走到 finally 清理)→ 视为陈死锁,可安全抢占。
+// README「状态目录运维」)。用一个内容为 {pid,ts,token} 的 lockfile 兜底:
+//   - 获取走 'wx' 独占创建(原子,无读-写 TOCTOU 窗口);
+//   - 存在且未超时(LOCK_STALE_MS)→ 本轮直接跳过并告警,不动任何状态;
+//   - 超时(持锁进程大概率已崩溃/被杀,没能走到 finally 清理;正常长任务靠事件间
+//     心跳 refreshLock 续期,不会误判)→ 视为陈死锁,可抢占;
+//   - 释放/续期前校验随机 owner token,防止迟到的旧持有者误删/偷回抢占者的锁。
 //
 // 只在「确实使用默认真实磁盘 readStateFn/writeStateFn」时才启用——测试注入内存版
 // I/O 时天然跳过(与 monitor.mjs 的快照淘汰用同一判断手法),不会让单测意外去碰
@@ -106,39 +110,80 @@ function lockFilePath(stateDir) {
   return path.join(resolveStatePaths(stateDir).stateDir, LOCK_FILE_NAME);
 }
 
-function acquireLock(stateDir, nowMs) {
+export function acquireLock(stateDir, nowMs) {
   const lockPath = lockFilePath(stateDir);
   try {
     fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   } catch { /* 目录已存在或创建失败,后续写锁会如实报错 */ }
 
-  try {
-    const existingRaw = fs.readFileSync(lockPath, 'utf-8');
-    const existing = JSON.parse(existingRaw);
-    const age = nowMs - (existing?.ts ?? 0);
-    if (Number.isFinite(age) && age < LOCK_STALE_MS) {
-      return { acquired: false, lockPath: null, holder: existing };
+  const token = randomUUID();
+  const payload = JSON.stringify({ pid: process.pid, ts: nowMs, token });
+  // 'wx' 独占创建:文件已存在直接 EEXIST,消除旧实现「读到无锁→普通覆盖写」之间
+  // 两个进程都判定无锁、双双写成功的 TOCTOU 窗口。
+  const tryExclusiveCreate = () => {
+    try {
+      fs.writeFileSync(lockPath, payload, { flag: 'wx' });
+      return { acquired: true, lockPath, token };
+    } catch (e) {
+      return e;
     }
-    console.error(`[AUTOHEAL] 发现陈死 heal 锁(pid=${existing?.pid ?? '?'}, ${Math.round(age / 1000)}s 前),抢占`);
-  } catch {
-    // 不存在 / 不可读 / 内容损坏 → 视为无锁,正常获取
-  }
+  };
 
-  try {
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, ts: nowMs }), 'utf-8');
-    return { acquired: true, lockPath };
-  } catch (e) {
+  let result = tryExclusiveCreate();
+  if (!(result instanceof Error)) return result;
+  if (result.code !== 'EEXIST') {
     // 写锁本身失败(如状态目录不可写)不该阻塞治愈——fail-open,只告警
-    console.error(`[AUTOHEAL] heal 锁写入失败(忽略,本轮不加锁保护): ${e.message}`);
-    return { acquired: true, lockPath: null };
+    console.error(`[AUTOHEAL] heal 锁写入失败(忽略,本轮不加锁保护): ${result.message}`);
+    return { acquired: true, lockPath: null, token: null };
   }
-}
 
-function releaseLock(lockPath) {
-  if (!lockPath) return;
+  // 锁已存在:读内容判陈死(内容损坏视同陈死——无法证明持有者活着)
+  let existing = null;
+  try {
+    existing = JSON.parse(fs.readFileSync(lockPath, 'utf-8'));
+  } catch { /* 不可读/损坏 → existing 保持 null */ }
+  const age = nowMs - (existing?.ts ?? NaN);
+  if (Number.isFinite(age) && age < LOCK_STALE_MS) {
+    return { acquired: false, lockPath: null, token: null, holder: existing };
+  }
+
+  // 陈死抢占:unlink 后重试独占创建一次。unlink→create 之间仍有极小竞态窗口(两个
+  // 抢占者同时到这:双双 unlink 后只有一个 wx 成功,另一个 EEXIST 退让;真正的坏序
+  // 是 A 刚 create 就被 B unlink 掉——毫秒级窗口,且 releaseLock/refreshLock 的
+  // token 校验保证即使发生也不会互删/互偷,最坏退化为无锁运行=旧实现的常态)。
+  console.error(`[AUTOHEAL] 发现陈死 heal 锁(pid=${existing?.pid ?? '?'}, ${Number.isFinite(age) ? Math.round(age / 1000) + 's 前' : '内容损坏'}),抢占`);
   try {
     fs.unlinkSync(lockPath);
-  } catch { /* 已被清理或从未成功创建,忽略 */ }
+  } catch { /* 已被别的抢占者清理,继续尝试创建 */ }
+  result = tryExclusiveCreate();
+  if (!(result instanceof Error)) return result;
+  if (result.code === 'EEXIST') {
+    // 别的抢占者刚好先创建成功 → 本轮退让
+    return { acquired: false, lockPath: null, token: null, holder: null };
+  }
+  console.error(`[AUTOHEAL] heal 锁写入失败(忽略,本轮不加锁保护): ${result.message}`);
+  return { acquired: true, lockPath: null, token: null };
+}
+
+// 心跳续期:每处理完一个事件刷新 ts,合法长任务(单事件 LLM+验证可能累计超过
+// LOCK_STALE_MS)不会被后来者误判陈死。token 不匹配说明锁已被合法抢占——绝不能
+// 把锁改回自己(那等于偷回),静默放弃。
+export function refreshLock(lockPath, token, nowMs) {
+  if (!lockPath) return;
+  try {
+    const current = JSON.parse(fs.readFileSync(lockPath, 'utf-8'));
+    if (current?.token !== token) return;
+    fs.writeFileSync(lockPath, JSON.stringify({ ...current, ts: nowMs }), 'utf-8');
+  } catch { /* 读/写失败不致命:最坏情形=心跳缺失,超时后按陈死处理 */ }
+}
+
+export function releaseLock(lockPath, token) {
+  if (!lockPath) return;
+  try {
+    const current = JSON.parse(fs.readFileSync(lockPath, 'utf-8'));
+    if (current?.token !== token) return; // 锁已被合法抢占,不得误删别人的锁
+    fs.unlinkSync(lockPath);
+  } catch { /* 已被清理或内容损坏,忽略 */ }
 }
 
 // ── 规则文件(全站 { [siteId]: {version, variants, prev?} }) ────────
@@ -648,7 +693,7 @@ export async function healPendingEvents(contracts, cfg = {}, deps = {}) {
   // 单进程假设 + lockfile 兜底(见上方 acquireLock 注释):只在真用默认磁盘 I/O 时启用,
   // 测试注入的内存版 readStateFn/writeStateFn 天然跳过,不碰真实状态目录。
   const usingRealDisk = resolvedDeps.readStateFn === defaultReadState && resolvedDeps.writeStateFn === defaultWriteState;
-  let lock = { acquired: true, lockPath: null };
+  let lock = { acquired: true, lockPath: null, token: null };
   let exitHandler = null;
   if (usingRealDisk) {
     lock = acquireLock(cfg.stateDir, resolvedDeps.nowFn());
@@ -658,7 +703,7 @@ export async function healPendingEvents(contracts, cfg = {}, deps = {}) {
       return summary;
     }
     if (lock.lockPath) {
-      exitHandler = () => releaseLock(lock.lockPath);
+      exitHandler = () => releaseLock(lock.lockPath, lock.token);
       process.once('exit', exitHandler);
     }
   }
@@ -690,6 +735,10 @@ export async function healPendingEvents(contracts, cfg = {}, deps = {}) {
       if (outcome === 'healed') summary.healed++;
       else if (outcome === 'failed') summary.failed++;
       else summary.retrying++;
+
+      // 心跳:单事件(LLM 提议+验证)可能耗时数分钟,多事件累计轻易超过 LOCK_STALE_MS,
+      // 不续期的话合法运行中的锁会被后来的进程判陈死抢占。
+      refreshLock(lock.lockPath, lock.token, resolvedDeps.nowFn());
     }
 
     // 只保存队列——规则已经在每个成功事件里各自落盘,这里不再无条件重复保存
@@ -700,7 +749,7 @@ export async function healPendingEvents(contracts, cfg = {}, deps = {}) {
     console.error(`[AUTOHEAL] healPendingEvents 顶层异常(fail-open): ${e?.message}`);
   } finally {
     if (usingRealDisk) {
-      releaseLock(lock.lockPath);
+      releaseLock(lock.lockPath, lock.token);
       if (exitHandler) process.removeListener('exit', exitHandler);
     }
   }
