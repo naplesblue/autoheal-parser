@@ -12,6 +12,13 @@
  * 无 LLM 降级档:deps.callLLMFn 未提供时,L0 照常跑;L0 失败只告警,不调 L1、不入队——
  * 这是「先只跑监控,想要自愈再填 LLM key」的采用坡道。
  *
+ * 单写者:多站是用 Promise.all 并发跑的(见 runMonitor),但治愈队列/快照是所有站共享的
+ * 单一状态文件——若每站各自「读队列→改→写队列」,并发下后写的会用它自己读到的旧队列
+ * 覆盖别站刚写入的事件,丢事件且没有任何报错(经验复现:两站并发入队,队列最终只剩 1 个
+ * 事件而不是 2 个)。因此 processSite 不接触队列/快照读写,只返回本站候选
+ *({freshItems, candidate});runMonitor 在 Promise.all 收齐全部站点结果后,统一读一次队列、
+ * 逐候选去重合并、写一次(见 commitCandidates)。快照写入同理集中在这里顺序执行。
+ *
  * DI 设计:readStateFn/writeStateFn 是通用的「按绝对路径读写文件内容」抽象(而非
  * 只服务某一个状态文件),默认实现落到真实磁盘(cfg.stateDir 派生的路径,见
  * config_util.mjs),写入原子(临时文件 + rename)。测试注入内存版即可让全流程
@@ -222,16 +229,9 @@ async function writeSnapshot(siteId, htmlSha, html, deps, paths) {
   return snapshotPath;
 }
 
-// ── 入队(去重:同 siteId+htmlSha256 的未终态事件不重复入队) ──────
-async function enqueueHealEvent({ site, htmlSha, html, rules, type, baselineItems, reason, deps, paths }) {
-  const queue = await loadQueue(deps, paths);
-  const dup = queue.find(e => e.siteId === site.id && e.htmlSha256 === htmlSha && !TERMINAL_STATUSES.has(e.status));
-  if (dup) return false;
-
-  const snapshotPath = await writeSnapshot(site.id, htmlSha, html, deps, paths);
-  const nowIso = new Date(deps.nowFn()).toISOString();
-
-  queue.push({
+// ── 入队候选 → 队列条目(不读写队列文件;写入由 runMonitor 单写者集中处理) ──
+function buildQueueEntry({ site, htmlSha, snapshotPath, rules, type, baselineItems, reason, nowIso }) {
+  return {
     eventId: randomUUID(),
     type,
     siteId: site.id,
@@ -246,9 +246,7 @@ async function enqueueHealEvent({ site, htmlSha, html, rules, type, baselineItem
     nextRetryAt: nowIso,
     status: 'pending',
     createdAt: nowIso,
-  });
-  await saveQueue(queue, deps, paths);
-  return true;
+  };
 }
 
 // ── fresh 条目摘要回源补全 ───────────────────────────────────────
@@ -284,6 +282,11 @@ async function enrichSummaries(fresh, site, deps, siteDeadline) {
 }
 
 // ── 单站编排 ─────────────────────────────────────────────────────
+// 不再自己读写治愈队列/写快照——多站在 runMonitor 里用 Promise.all 并发跑这个函数,
+// 若各自读-改-写同一份队列文件,后写的会覆盖先写的、丢事件(见文件头「单写者」说明)。
+// 这里只计算并返回本站结果:freshItems(当轮产出)+ candidate(至多一个待入队的治愈/观测
+// 事件候选,或 null)。真正的入队(去重、生成 eventId、写快照、写队列文件)全部收拢到
+// runMonitor 在 Promise.all 之后做,读一次、合并、写一次。
 async function processSite(site, cfg, deps, paths) {
   const { nowFn } = deps;
   const t0 = nowFn();
@@ -299,13 +302,13 @@ async function processSite(site, cfg, deps, paths) {
     if (!entry.ok) {
       console.error(`[AUTOHEAL] ${site.id} 入口失败: ${entry.reason}${entry.detail ? ` (${entry.detail})` : ''}`);
       console.error(`[AUTOHEAL] ${site.id} L0=skip L1=no fresh=0 queued=no`);
-      return [];
+      return { freshItems: [], candidate: null };
     }
 
     if (!checkIdentity(site, entry.finalUrl, entry.html)) {
       console.error(`[SOURCE-DISCOVERY-FAIL] ${site.id} finalUrl=${entry.finalUrl}`);
       console.error(`[AUTOHEAL] ${site.id} L0=skip L1=no fresh=0 queued=no`);
-      return [];
+      return { freshItems: [], candidate: null };
     }
 
     const { evaluated, winner } = runL0(entry.html, rules, site, nowFn, entry.finalUrl);
@@ -314,7 +317,7 @@ async function processSite(site, cfg, deps, paths) {
       const fresh = filterFreshItems(winner.validated.items, lookbackHours, nowFn());
       console.error(`[AUTOHEAL] ${site.id} L0=ok L1=no fresh=${fresh.length} queued=no`);
       await enrichSummaries(fresh, site, deps, siteDeadline);
-      return fresh;
+      return { freshItems: fresh, candidate: null };
     }
 
     const l0Verdict = evaluated[0]?.validated.verdict ?? 'empty';
@@ -322,7 +325,7 @@ async function processSite(site, cfg, deps, paths) {
     // ── L0 全变体失败,但未配置 LLM → 只告警,不调 L1、不入队 ──
     if (!llmEnabled) {
       console.error(`[AUTOHEAL] ${site.id} L0=${l0Verdict} L1/heal 未启用(未配置 LLM)`);
-      return [];
+      return { freshItems: [], candidate: null };
     }
 
     // ── L0 全变体失败 → L1 剩余预算内直抽兜底 ──
@@ -339,18 +342,43 @@ async function processSite(site, cfg, deps, paths) {
     const type = l1Ok ? 'heal' : 'observe';
     const baselineItems = l1Ok ? l1.items : [];
     const reason = l1Ok ? 'l1_extracted' : (l1.reasons?.[0]?.reason || 'l1_empty');
-
-    const queued = await enqueueHealEvent({ site, htmlSha, html: entry.html, rules, type, baselineItems, reason, deps, paths });
-
     const fresh = l1Ok ? filterFreshItems(baselineItems, lookbackHours, nowFn()) : [];
-    console.error(
-      `[AUTOHEAL] ${site.id} L0=${l0Verdict} L1=${l1Ok ? 'used' : 'no'} fresh=${fresh.length} queued=${queued ? type : 'no'}`
-    );
-    return fresh;
+
+    return {
+      freshItems: fresh,
+      candidate: { site, htmlSha, html: entry.html, rules, type, baselineItems, reason, l0Verdict, l1Ok, freshCount: fresh.length },
+    };
   } catch (e) {
     console.error(`[AUTOHEAL] ${site.id} 未预期异常(fail-open): ${e?.message}`);
-    return [];
+    return { freshItems: [], candidate: null };
   }
+}
+
+// ── 单写者:Promise.all 收齐所有站点结果后,读一次队列、逐候选去重合并、写一次 ──
+async function commitCandidates(candidates, deps, paths) {
+  if (!candidates.length) return;
+  const queue = await loadQueue(deps, paths);
+
+  for (const c of candidates) {
+    const dup = queue.find(e => e.siteId === c.site.id && e.htmlSha256 === c.htmlSha && !TERMINAL_STATUSES.has(e.status));
+    let queued = false;
+    if (!dup) {
+      // 快照写入同理集中在这里,单写者顺序执行(非并发),避免多站并发写同一快照目录
+      // 触发的目录扫描/淘汰竞态(见 writeSnapshot 里的 pruneOldSnapshots)。
+      const snapshotPath = await writeSnapshot(c.site.id, c.htmlSha, c.html, deps, paths);
+      const nowIso = new Date(deps.nowFn()).toISOString();
+      queue.push(buildQueueEntry({
+        site: c.site, htmlSha: c.htmlSha, snapshotPath, rules: c.rules,
+        type: c.type, baselineItems: c.baselineItems, reason: c.reason, nowIso,
+      }));
+      queued = true;
+    }
+    console.error(
+      `[AUTOHEAL] ${c.site.id} L0=${c.l0Verdict} L1=${c.l1Ok ? 'used' : 'no'} fresh=${c.freshCount} queued=${queued ? c.type : 'no'}`
+    );
+  }
+
+  await saveQueue(queue, deps, paths);
 }
 
 /**
@@ -377,9 +405,13 @@ export async function runMonitor(contracts, cfg = {}, deps = {}) {
     sites.map(site =>
       processSite(site, cfg, resolvedDeps, paths).catch(e => {
         console.error(`[AUTOHEAL] ${site.id} 未预期异常(顶层兜底,fail-open): ${e?.message}`);
-        return [];
+        return { freshItems: [], candidate: null };
       })
     )
   );
-  return results.flat();
+
+  const candidates = results.map(r => r.candidate).filter(Boolean);
+  await commitCandidates(candidates, resolvedDeps, paths);
+
+  return results.flatMap(r => r.freshItems);
 }

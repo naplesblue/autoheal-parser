@@ -224,3 +224,56 @@ test('无 LLM 降级档: 未配置 callLLMFn 时 selector 失效 → 不调 L1�
   assert.deepEqual(result, []);
   assert.equal(store.files.has(PATHS.queuePath), false, '无 LLM 降级档不该写队列文件');
 });
+
+// ── 9. 多站并行入队(评审复现:两站并发触发 heal,读-改-写竞态会丢事件)────
+// 旧实现里 processSite 各自「读队列→改→写队列」,Promise.all 并发跑多站时,两站几乎
+// 同时读到同一份(旧)队列快照、各自在自己那份副本上追加一个事件再写回——后写的覆盖
+// 先写的,最终队列只剩 1 个事件而不是 2 个(评审原话:expectedEvents:2, actualEvents:1)。
+// 现在 processSite 只返回候选,不接触队列;runMonitor 在 Promise.all 之后单写者合并、写一次。
+const SECOND_CONTRACT = {
+  ...EXAMPLE_CONTRACT,
+  id: 'example-blog-two',
+  entryOrigin: 'https://www.example-blog-two.test',
+  articleOrigins: ['https://cdn.example-blog-two.test'],
+  identityMarker: { type: 'title-contains', value: 'Example Blog Two' },
+  source: 'example-blog-two',
+};
+
+const BROKEN_SELECTOR_HTML_2 =
+  `<!doctype html><html><head><title>Example Blog Two - Posts</title></head><body><div class="card">改版后卡片,旧选择器不再匹配</div></body></html>`;
+
+test('多站并行入队: 两站同时进 L1 触发 heal → 队列必须恰好 2 个事件(评审复现场景)', async () => {
+  const store = makeMemoryStore();
+  const freshIso = '2026-07-17T07:30:00.000Z';
+
+  const fetchFn = async (url) => {
+    if (url === 'https://www.example-blog.test/') return htmlResponse(BROKEN_SELECTOR_HTML);
+    if (url === 'https://www.example-blog-two.test/') return htmlResponse(BROKEN_SELECTOR_HTML_2);
+    if (url === 'https://cdn.example-blog.test/posts/new-layout-post') return htmlResponse(ARTICLE_HTML);
+    if (url === 'https://cdn.example-blog-two.test/posts/new-layout-post-2') return htmlResponse(ARTICLE_HTML);
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const callLLMFn = async (sys, user) => {
+    if (user.includes('Example Blog Two')) {
+      return JSON.stringify({
+        items: [{ title: '新版博客二文章标题', url: 'https://cdn.example-blog-two.test/posts/new-layout-post-2', publishedAt: freshIso }],
+      });
+    }
+    return JSON.stringify({
+      items: [{ title: '新版博客文章标题', url: 'https://cdn.example-blog.test/posts/new-layout-post', publishedAt: freshIso }],
+    });
+  };
+
+  const result = await runMonitor([EXAMPLE_CONTRACT, SECOND_CONTRACT], { lookbackHours: 36, stateDir: STATE_DIR }, {
+    fetchFn, callLLMFn, nowFn: () => FIXED_NOW,
+    readStateFn: store.readStateFn, writeStateFn: store.writeStateFn,
+  });
+
+  assert.equal(result.length, 2, '两站各自 fresh items 都不该丢');
+
+  const queue = JSON.parse(store.files.get(PATHS.queuePath));
+  assert.equal(queue.length, 2, '两站并发入队,队列必须恰好 2 个事件(不能因竞态互相覆盖丢成 1 个)');
+  const siteIds = queue.map(e => e.siteId).sort();
+  assert.deepEqual(siteIds, ['example-blog', 'example-blog-two']);
+  assert.ok(queue.every(e => e.type === 'heal' && e.status === 'pending'));
+});
