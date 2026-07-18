@@ -345,3 +345,70 @@ test('enrichSummaries 开启: 并发 ≤3,且重定向到私网地址的条目�
   const others = result.filter(i => !i.url.includes('post-5'));
   assert.ok(others.length === 4 && others.every(i => i.summary !== i.title), '其余条目应成功回源拿到摘要');
 });
+
+// ── 12+13. 终态名称对齐:去重只对「非终态」事件生效 ─────────────
+// L2(parser_heal.mjs)的真实状态机是 pending → healed(瞬时)→ acked / failed。
+// 旧代码的 TERMINAL_STATUSES 写的是 resolved/rejected/expired(L2 从未产出的值),
+// 导致「未终态事件才算重复」的判定形同虚设:acked/failed(L2 真正的终态)会被
+// 误判成「非终态」,同一份坏 HTML 再次触发时永远拒绝重新入队。
+test('去重对齐 L2 真实终态: 同 htmlSha256 的事件已是 acked → 允许重新入队(不被误判为未终态)', async () => {
+  const store = makeMemoryStore();
+  const freshIso = '2026-07-17T07:30:00.000Z';
+  const html = BROKEN_SELECTOR_HTML;
+  const { createHash } = await import('node:crypto');
+  const htmlSha = createHash('sha256').update(html, 'utf-8').digest('hex');
+
+  store.files.set(PATHS.queuePath, JSON.stringify([{
+    eventId: 'evt-old', type: 'heal', siteId: 'example-blog', htmlSha256: htmlSha,
+    snapshotPath: '/fake/old.html', baseRuleVersion: 1, fromLayoutId: 'example-blog-2026-07',
+    candidateLayoutId: 'example-blog-20260710-h1', baselineItems: [], reason: 'l1_extracted',
+    attempts: 0, nextRetryAt: FIXED_NOW, status: 'acked', createdAt: FIXED_NOW, healedAt: FIXED_NOW,
+  }]));
+
+  const fetchFn = async (url) => {
+    if (url === 'https://www.example-blog.test/') return htmlResponse(html);
+    if (url === 'https://cdn.example-blog.test/posts/new-layout-post') return htmlResponse(ARTICLE_HTML);
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const callLLMFn = async () => JSON.stringify({
+    items: [{ title: '新版博客文章标题', url: 'https://cdn.example-blog.test/posts/new-layout-post', publishedAt: freshIso }],
+  });
+
+  await runMonitor([EXAMPLE_CONTRACT], { lookbackHours: 36, stateDir: STATE_DIR }, {
+    fetchFn, callLLMFn, nowFn: () => FIXED_NOW,
+    readStateFn: store.readStateFn, writeStateFn: store.writeStateFn,
+  });
+
+  const queue = JSON.parse(store.files.get(PATHS.queuePath));
+  assert.equal(queue.length, 2, 'acked 是 L2 真实终态,不该拦下同一份 HTML 的重新入队');
+  const pendingEvents = queue.filter(e => e.status === 'pending');
+  assert.equal(pendingEvents.length, 1);
+});
+
+test('去重对齐 L2 真实终态: 同 htmlSha256 已有 pending 事件 → 不重复入队', async () => {
+  const store = makeMemoryStore();
+  const html = BROKEN_SELECTOR_HTML;
+  const { createHash } = await import('node:crypto');
+  const htmlSha = createHash('sha256').update(html, 'utf-8').digest('hex');
+
+  store.files.set(PATHS.queuePath, JSON.stringify([{
+    eventId: 'evt-pending', type: 'observe', siteId: 'example-blog', htmlSha256: htmlSha,
+    snapshotPath: '/fake/old.html', baseRuleVersion: 1, fromLayoutId: 'example-blog-2026-07',
+    candidateLayoutId: null, baselineItems: [], reason: 'l1_empty',
+    attempts: 0, nextRetryAt: FIXED_NOW, status: 'pending', createdAt: FIXED_NOW,
+  }]));
+
+  const fetchFn = async (url) => {
+    if (url === 'https://www.example-blog.test/') return htmlResponse(html);
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const callLLMFn = async () => JSON.stringify({ items: [] });
+
+  await runMonitor([EXAMPLE_CONTRACT], { stateDir: STATE_DIR }, {
+    fetchFn, callLLMFn, nowFn: () => FIXED_NOW,
+    readStateFn: store.readStateFn, writeStateFn: store.writeStateFn,
+  });
+
+  const queue = JSON.parse(store.files.get(PATHS.queuePath));
+  assert.equal(queue.length, 1, 'pending 是未终态,同一份 HTML 不该重复入队');
+});

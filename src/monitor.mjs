@@ -45,9 +45,14 @@ const ENRICH_PER_ITEM_BUDGET_MS = 8000;
 const ENRICH_CONCURRENCY = 3;
 const ENRICH_HTML_TRUNCATE_CHARS = 200_000;
 
-// 本模块永远只写 status:'pending';这里预留未来治愈流程(L2)会写入的终态,
-// 用于「未终态事件才算重复」的去重判定,目前实际命中的只有 'pending'。
-const TERMINAL_STATUSES = new Set(['resolved', 'rejected', 'expired']);
+// 本模块永远只写 status:'pending';这里列出治愈流程(L2,parser_heal.mjs)实际会
+// 写回的终态,用于「未终态事件才算重复」的去重判定——L2 的真实状态机是
+// pending(可重试)→ healed(短暂中间态,同步内紧接着转 acked)→ acked(成功终态)
+// / failed(失败终态)。旧版本这里写的是 resolved/rejected/expired,L2 从未产出过
+// 这三个值,导致这条去重判定形同虚设:同一份坏 HTML 只要还在 pending 之外的任何
+// L2 终态(acked/failed),旧代码仍会判定为"未终态"而拒绝重新入队,新一轮改版/
+// 再次失效时该事件永远不会被重新排队。
+const TERMINAL_STATUSES = new Set(['failed', 'healed', 'acked']);
 
 // ── 默认状态存取(真实磁盘) ──────────────────────────────────────
 function defaultReadState(filePath) {
