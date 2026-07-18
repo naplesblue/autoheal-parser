@@ -4,6 +4,35 @@ Contract-anchored, self-healing HTML parser for a small set of sites you actuall
 (dated item feeds: blogs, newsrooms, changelogs). Three layers — deterministic parsing, timed
 LLM fallback, async self-healing — so a selector break never means silent data loss.
 
+**一分钟看到真实产出**(不需要任何 API key):
+
+```bash
+git clone https://github.com/naplesblue/autoheal-parser.git
+cd autoheal-parser
+npm install
+npm run quickstart
+```
+
+```
+[quickstart] 模式: 纯 L0(未配置 LLM key)
+[anthropic-news] 纯 L0 → 找到 10 条文章
+  - [2026-07-14] Introducing Claude for Teachers
+    https://www.anthropic.com/news/claude-for-teachers
+  - [2026-07-14] Anthropic commits $10 million to Canadian AI research
+    ...
+```
+
+Bundled demos(`npm run quickstart -- --list`):
+
+- `anthropic-news`
+- `anthropic-engineering`
+- `huggingface-blog`
+- `manus-blog`
+- `groq-news`
+
+这些契约是 best-effort 的开箱示例,**不是稳定公共 API**——会随目标网站改版而失效;
+请复制到自己的项目后自行维护。
+
 ## 定位
 
 **契约锚定的自愈 HTML 解析器,盯你在乎的少数网站——带日期的条目流:博客、新闻室、changelog。**
@@ -33,9 +62,13 @@ autoheal-parser 反过来做:**你先声明契约**——这个站的文章链�
 
 ```bash
 npm install
-node examples/quickstart.mjs                              # 纯 L0,零依赖零 key
-cp .env.example .env && vi .env                            # 填入 DEEPSEEK_API_KEY
-npm run quickstart                                          # L0 + L1 兜底 + 可自愈
+npm run quickstart                         # 默认跑 anthropic-news,纯 L0,零 key
+npm run quickstart -- --site huggingface   # 跑单个内置示例(id 或唯一子串)
+npm run quickstart -- --all                # 跑全部 5 个内置示例
+npm run quickstart -- --list               # 查看可用网站
+
+cp .env.example .env && vi .env            # 填入 DEEPSEEK_API_KEY
+npm run quickstart                         # L0 + L1 兜底 + 可自愈
 # 或不建 .env 直接行内: DEEPSEEK_API_KEY=sk-xxx npm run quickstart
 ```
 
